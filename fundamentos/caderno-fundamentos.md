@@ -1358,4 +1358,39 @@ Para soltar todas as threads ao mesmo tempo. Sem ele, a primeira terminaria ante
 
 ---
 
+## Provão #1 — 29/11/2026
+
+**Parte 1 (múltipla escolha):** 64% (9/14), sem revisão, cobrindo os tópicos 1 a 16.
+**Erros:** Q1 (débito/crédito), Q9 (400 × 422), Q10 (timeout = PENDENTE), Q11 (fake × mock), Q12 (converter coluna × parâmetro).
+**Padrão:** só um erro é de matéria antiga; os outros quatro são das últimas duas semanas. Não é esquecimento: são **distinções finas**, que já tinham dado trabalho na primeira vez e pedem **repetição**.
+
+**Parte 2 (abertas):** as respostas confirmaram os mesmos pontos.
+
+### Pontos a reforçar
+
+**1. Débito e crédito são lados, não "sai" e "entra".**
+- Esquecer a intuição do extrato bancário: quando o banco diz "crédito na sua conta", é do ponto de vista **do banco** (a sua conta é uma dívida dele, um passivo).
+- Regra: **Ativo e Despesa aumentam com débito**; **Passivo, Patrimônio Líquido e Receita aumentam com crédito**.
+- Venda à vista de R$ 200: **Débito Caixa 200** (ativo aumenta) / **Crédito Receita de vendas 200** (receita aumenta).
+- Compra de estoque à vista: Débito Estoque / Crédito Caixa.
+
+**2. 400 × 422:** JSON quebrado ou tipo errado → 400. JSON válido que viola regra de negócio → 422.
+
+**3. Timeout ao cobrar = "não sei".**
+- Gravar FALHA é perigoso porque o PSP **pode ter cobrado**: o cliente vê "falhou", paga de novo e é cobrado duas vezes; e a contagem de impacto fica errada.
+- Fazer: gravar **PENDENTE** → **consultar o PSP** (reconciliação) → só então decidir. Retentar sem consultar é o que causou o lab 3; retry só com chave de idempotência estável.
+
+**4. Fake × mock.**
+- Fake = implementação de verdade, simplificada (HashMap), que **guarda**. O teste confere o **estado**: `repository.total() == 0` prova que nada foi gravado, seja qual for o método usado.
+- Mock com `verify` confere a **chamada** e quebra se a implementação trocar de método, mesmo com o comportamento certo.
+- O fake não "simula o desequilíbrio": quem decide o desequilíbrio é o domínio de verdade.
+
+**5. Índice e conversão.**
+- `conta_id::text = :id` é lento **não por causa do tamanho do texto**, e sim porque o banco precisa **converter a coluna de cada linha**, então não usa o índice (Seq Scan).
+- Corrigir convertendo **o parâmetro** (`conta_id = CAST(:id AS uuid)`) ou recebendo o id como `UUID`.
+
+**Plano:** flashcards desses 5 pontos no aquecimento das próximas aulas; o item 4 entra na aula de testes na prática (01/12).
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
