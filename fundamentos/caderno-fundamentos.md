@@ -1124,4 +1124,238 @@ Saturação do pool de conexões (conexões esperando acima de um limite por alg
 
 ---
 
+## 16. Caso de uso, API REST e Idempotency-Key no ledger (semana 3)
+
+**Praticado em:** 20 a 29/11/2026 · **No projeto:** ledger-service, PR #3 (API) e branch `feat/idempotency-key` · **Liga com:** idempotência (5), REST (12), testes (14), transações (4)
+
+> Roteiro reutilizável: é o passo a passo para implementar uma API com caso de uso e idempotência em qualquer projeto (inclusive no IronVault).
+
+### Resumo
+
+#### 1. O caminho de uma requisição (arquitetura hexagonal)
+
+```
+HTTP POST /v1/lancamentos  (header Idempotency-Key + JSON)
+  │
+  ▼  adapters/in/web
+LancamentoController ── request.toCommand(chave) ──► CriarLancamentoCommand
+  │
+  ▼  application
+CriarLancamentoComRetentativa  (porteiro: tenta de novo em corrida)
+  │
+  ▼
+CriarLancamentoService  (@Transactional: hash → busca chave → replay / conflito / cria)
+  │                         │
+  ▼  domain                 ▼  application/port/out
+Lancamento.criar(...)    LancamentoRepository · ChaveIdempotenciaRepository
+                            │
+                            ▼  adapters/out/persistence
+                         adapters JPA → Postgres
+  │
+  ▼  resposta
+LancamentoResponse.from(lancamento) → 201 + Location
+```
+
+- **Controller só traduz HTTP:** JSON → comando, resultado → status + corpo. Não monta domínio nem chama repositório.
+- **Caso de uso orquestra:** monta o domínio, deixa ele validar, salva. Não sabe nada de HTTP (a chave chega dentro do comando).
+- **DTOs na borda (`request`/`response`, records):** o domínio nunca sai direto pela API; cada lado evolui sozinho.
+- **Conversões:** `request.toCommand(...)` (HTTP → aplicação) e `LancamentoResponse.from(...)` (domínio → HTTP), ambas dentro do adapter web.
+- **Visibilidade:** adapters package-private; fora do pacote só se enxerga a porta. Método sem modificador não é visível em subpacote (`response.from` precisa ser `public`).
+
+#### 2. Validação em três camadas (defesa em profundidade)
+
+| Camada | Exemplo | Papel |
+|---|---|---|
+| Request | `@Positive`, `@NotNull`, `@NotEmpty List<@Valid ...>` + `@Valid @RequestBody` | erro rápido e claro (400) |
+| Domínio | `if (valor <= 0)` na `Partida` | garantia: impossível existir dado inválido, venha de onde vier |
+| Banco | `CHECK (valor_em_centavos > 0)` | última linha |
+
+O domínio **nunca** confia em quem o chama: a validação do request protege só uma porta (Kafka, jobs e estorno não passam por ela).
+
+#### 3. Erros: um lugar só, sempre em ProblemDetail
+
+`ApiExceptionHandler extends ResponseEntityExceptionHandler` + `@RestControllerAdvice`.
+
+| Situação | Status | Quem trata |
+|---|---|---|
+| JSON malformado / tipo errado (`"abc"`) | 400 | herdado do `ResponseEntityExceptionHandler` (`HttpMessageNotReadableException`) |
+| Bean Validation falhou (`-100`) | 400 | herdado (`MethodArgumentNotValidException`) |
+| Header `Idempotency-Key` ausente | 400 | herdado (`MissingRequestHeaderException`, via `@RequestHeader` obrigatório) |
+| Lançamento não encontrado | 404 | `LancamentoNaoEncontradoException` (lançada com `orElseThrow` no controller) |
+| Lançamento desequilibrado | 422 | `LancamentoDesequilibradoException` (domínio) |
+| Idempotency-Key reutilizada com corpo diferente | 422 | `ChaveIdempotenciaConflitoException` (aplicação) |
+
+- Sem tratamento, uma exceção vira **500** ("culpa do servidor", dispara alerta e retry). Erro do cliente tem que ser 4xx.
+- A exceção recebe o **dado** e monta a mensagem (`new ...ConflitoException(chave)`); nada de detalhe interno (hash) na mensagem.
+
+#### 4. Idempotency-Key: as decisões (ADR-002)
+
+- Header `Idempotency-Key` **obrigatório** (sem ele, 400).
+- Tabela `idempotency_keys` no **mesmo Postgres**, gravada **na mesma transação** do lançamento.
+- Linha: `chave` (PK, `VARCHAR(255)`, chave natural vinda do cliente), `hash_requisicao` (`CHAR(64)`, SHA-256 em hex), `lancamento_id` (FK), `criado_em` (+ índice para a limpeza).
+- **A chave identifica a operação; o hash confirma que a repetição é exatamente o mesmo pedido.**
+- Validade de 24 horas (limpeza por job — ainda a implementar).
+
+#### 5. A lógica do caso de uso
+
+```java
+@Transactional
+public Lancamento criar(CriarLancamentoCommand comando) {
+    String hash = calcularHash(comando);
+    Optional<ChaveIdempotencia> existente = chaveIdempotenciaRepository.buscar(comando.getIdempotencyKey());
+
+    if (existente.isPresent()) {                       // já houve pedido com esse protocolo
+        ChaveIdempotencia chave = existente.get();
+        if (!hash.equals(chave.getHashRequisicao())) {  // pedido diferente → conflito (422)
+            throw new ChaveIdempotenciaConflitoException(comando.getIdempotencyKey());
+        }
+        return lancamentoRepository.buscarPorId(chave.getLancamentoId()).orElseThrow(); // replay
+    }
+
+    Lancamento lancamento = Lancamento.criar(partidas);  // o domínio valida (422 → rollback, chave não fica)
+    lancamentoRepository.salvar(lancamento);
+    chaveIdempotenciaRepository.salvar(novaChave(comando, hash, lancamento));
+    return lancamento;
+}
+```
+
+- **Hash calculado sobre os campos do comando** (`conta|tipo|valor;...`), não sobre o JSON cru: a ordem dos campos no JSON não interfere.
+- **`@Transactional` no caso de uso**: sem ele, cada `salvar` teria a própria transação e uma queda no meio deixaria lançamento sem chave. Os testes com fake **não pegam isso** (HashMap não tem transação).
+- **422 de desequilíbrio não grava a chave**: o rollback desfaz tudo; o cliente corrige e tenta de novo com a mesma chave.
+
+#### 6. A corrida e o "porteiro"
+
+```
+Req A: buscar → não existe → cria L1 → grava chave → commit ✅ → 201 com L1
+Req B: buscar → não existe → cria L2 → grava chave → 💥 PK (23505) no commit → rollback (L2 some)
+         └─► porteiro pega DataIntegrityViolationException → chama de novo (transação NOVA)
+               → acha a chave → replay → 201 com L1 ✅
+```
+
+- O banco já protege o dinheiro (PK + rollback); o porteiro faz a resposta sair certa.
+- **Por que outra classe (`CriarLancamentoComRetentativa`)?** O `@Transactional` funciona por **proxy**. Chamada de dentro da própria classe (`this.criar`) **não passa pelo proxy** (auto-invocação) e não abre transação nova. A retentativa precisa vir de fora.
+- O erro estoura **no commit** (`JpaTransactionManager.doCommit`), quando o Hibernate manda o `INSERT`.
+
+#### 7. Persistência
+
+- `@JdbcTypeCode(SqlTypes.CHAR)` no campo do hash: sem isso, o `ddl-auto: validate` espera `VARCHAR` e recusa a coluna `CHAR(64)`.
+- `JpaRepository<ChaveIdempotenciaEntity, String>`: id `String` = **chave natural** (vem de fora), diferente das chaves substitutas (`UUID`/`long` gerados).
+- **Armadilha do `save()` com id preenchido:** o Spring Data faz `SELECT` antes e decide: linha não existe → `INSERT`; **linha existe → `UPDATE` (sobrescreve!)**. Na corrida, uma thread que chegou depois do commit da outra **atualizou** a chave para apontar para o seu lançamento, sem violar a PK e sem erro: dois lançamentos.
+- **Correção:** `ChaveIdempotenciaEntity implements Persistable<String>` com `isNew()` sempre `true` → o `save()` vai direto no `INSERT`; se a chave existe, a PK estoura e o porteiro faz o replay. Uma chave de idempotência nunca é atualizada.
+- Migration: `CREATE INDEX idx_<tabela>_<coluna>` na coluna usada no `WHERE` da limpeza. A PK já tem índice próprio.
+
+#### 8. Os testes, por camada
+
+| Teste | Nível | Dublê | O que prova |
+|---|---|---|---|
+| `CriarLancamentoServiceTest` (6) | unitário | **fake** dos dois repositórios | nova / replay / conflito / desequilibrado não grava |
+| `LancamentoControllerTest` | fatia web (`@WebMvcTest`) | **mock** (`@MockitoBean`) | 201 + Location, 400 (formato, validação, sem header), 404, 422 (desequilíbrio e chave) |
+| `LancamentoPersistenceAdapterTest` | integração | nenhum (Postgres real) | mapeamento e migrations |
+| `IdempotenciaConcorrenciaTest` | integração | nenhum (Postgres real) | 10 requisições simultâneas → 1 lançamento |
+
+- **Cada teste prova a sua camada:** "corpo diferente → conflito" no service; "conflito → 422" no controller (lá o corpo só precisa ser válido, quem decide é o mock).
+- **O teste acompanha o nome:** se o `@DisplayName` fala da chave, o `assert` olha a chave.
+- **O que o teste não confere, ele não protege** (o `detail` errado passou até ser conferido).
+
+**Receita AAA para escrever um teste do zero:**
+1. **Arrange:** que situação eu monto? (mock lança X / fake com dados)
+2. **Act:** que ação disparo? (requisição, chamada)
+3. **Assert:** o que precisa acontecer para eu ter certeza? (status, content-type, título, estado)
+Escreva as três respostas em comentários; depois cada uma vira uma ou duas linhas.
+
+**Anatomia do teste de concorrência:**
+- `ExecutorService` com N threads = N requisições em paralelo.
+- `CountDownLatch(1)` = largada: todas param no `await()` e saem juntas no `countDown()`. Sem isso, não há corrida.
+- `Future.get(10, SECONDS)` = resultado de cada thread; exceção na thread vira `ExecutionException`.
+- `JdbcTemplate` + contas `UUID.randomUUID()` = conta só o que este teste criou.
+- Vermelho esperado antes da correção: `ExecutionException` → `DataIntegrityViolationException` (SQLState 23505).
+- **Teste de concorrência pode passar por sorte (timing):** rodando sozinho passou; na suíte inteira, falhou. Por isso: `@RepeatedTest(10)` com **chave única a cada repetição** (`"chave-" + UUID.randomUUID()`). Sem a chave única, da 2ª repetição em diante todas cairiam no replay sem disputa.
+- Os avisos `SQLState: 23505` no log, com o teste verde, são o comportamento esperado: as threads batem na PK e o porteiro faz o replay.
+
+#### 9. Pendências conhecidas
+
+- Job de limpeza das chaves com mais de 24 horas.
+- O porteiro tenta de novo só uma vez e para qualquer `DataIntegrityViolationException` (aceitável aqui; numa evolução, checar a constraint).
+
+### Armadilhas em que caí
+
+- `Comand` / `toComand` com um "m": usar Shift+F6 para renomear em todo lugar.
+- `new Lancamento(...)` dentro do `map` do response: o `map` converte **cada partida** em `PartidaResponse`; o `id` e o `criadoEm` vêm direto do lançamento.
+- Construtor do comando com os parâmetros na ordem inversa: ler o "Required × Provided" do IntelliJ.
+- Achei que podia apagar o `if` da `Partida` depois do `@Positive` no request: não, defesa em profundidade.
+- Valor negativo sem tratamento virava **500**, não 400.
+- Coluna `chave` como `UUID`: a chave vem do cliente e pode ter qualquer formato → `VARCHAR(255)`.
+- `id_lancamento` em vez de `lancamento_id` (padrão do projeto); getter `getHash_requisicao` (camelCase no Java, underscore só no banco).
+- Adapter `public`: deve ser package-private, como os outros.
+- Teste do "desequilibrado não grava a chave" conferindo a exceção errada e o repositório errado.
+- No teste do 422 do controller, usei corpo com `"abc"`: o Spring barrou com 400 **antes** de chegar ao mock (`HttpMessageNotReadableException`).
+- Passei uma frase para a exceção que espera a **chave**: o `detail` saiu sem sentido e o teste não pegou porque não conferia o `detail`.
+- `IllegalArgumentException` para "SHA-256 indisponível": o certo é `IllegalStateException` (problema do ambiente, não do argumento).
+- Esqueci o `@Transactional` no caso de uso: os fakes passavam, mas o ADR (mesma transação) não estava cumprido.
+- O teste de concorrência passou sozinho e falhou na suíte: o `save()` com id preenchido fazia `UPDATE` em vez de `INSERT` e sobrescrevia a chave. Correção com `Persistable` (`isNew() = true`) e teste com `@RepeatedTest`.
+
+### Perguntas
+
+<details><summary>Por que o caso de uso não recebe o header HTTP diretamente?</summary>
+
+Porque a camada de aplicação não deve saber de HTTP. O controller tira a chave do header e coloca no comando; assim o mesmo caso de uso funciona para uma entrada via Kafka ou job.
+</details>
+
+<details><summary>Para que serve o hash, se a chave já identifica o pedido?</summary>
+
+A chave diz que já houve um pedido com aquele protocolo. O hash diz se a repetição é exatamente o mesmo pedido. Sem o hash, um corpo diferente com a mesma chave receberia o resultado antigo e o cliente acharia que o pedido novo foi feito.
+</details>
+
+<details><summary>Por que calcular o hash a partir do comando e não do JSON cru?</summary>
+
+Porque o mesmo pedido pode chegar com os campos do JSON em ordem diferente ou com espaços diferentes. Montando o texto a partir dos campos, numa ordem fixa, o hash fica estável.
+</details>
+
+<details><summary>Por que o 422 de lançamento desequilibrado não deixa a chave gravada?</summary>
+
+Porque a chave e o lançamento estão na mesma transação: a exceção causa rollback de tudo. Isso permite ao cliente corrigir o corpo e tentar de novo com a mesma chave; se a chave ficasse, ele estaria bloqueado.
+</details>
+
+<details><summary>Duas requisições iguais chegam juntas. O que garante um único lançamento?</summary>
+
+A chave primária da tabela idempotency_keys: só uma transação consegue inserir a chave; a outra viola a constraint no commit e faz rollback, apagando o próprio lançamento. Um porteiro fora da transação tenta de novo e cai no replay.
+</details>
+
+<details><summary>Por que a retentativa precisa estar em outra classe?</summary>
+
+O @Transactional funciona por proxy. Uma chamada de dentro da própria classe não passa pelo proxy (auto-invocação), então não abriria uma transação nova. Chamando a partir de outro bean, cada tentativa ganha a sua transação.
+</details>
+
+<details><summary>Os testes com fake passaram sem o @Transactional. Por quê, e o que isso ensina?</summary>
+
+O fake em HashMap não tem transação, então não consegue provar atomicidade. Só o teste de integração com Postgres real (como o de concorrência) prova esse comportamento. Cada tipo de teste prova coisas diferentes.
+</details>
+
+<details><summary>Por que validar no request se o domínio já valida?</summary>
+
+O request dá um erro rápido e claro (400) para o cliente. O domínio garante a regra para qualquer porta de entrada. O banco é a última linha. Cada camada pega um tipo de falha diferente.
+</details>
+
+<details><summary>Por que a chave de idempotência precisou implementar Persistable?</summary>
+
+Porque, com o id já preenchido, o save() do Spring Data faz SELECT antes e, se a linha existir, faz UPDATE. Numa corrida, a segunda requisição sobrescrevia a chave em vez de violar a chave primária, criando dois lançamentos sem erro. Com isNew() sempre true, o save() faz INSERT, a PK estoura e o replay acontece.
+</details>
+
+<details><summary>Por que um teste de concorrência deve ser repetido?</summary>
+
+Porque o resultado depende do timing das threads: ele pode passar por sorte numa execução e falhar em outra. Repetir várias vezes, com dados novos a cada repetição, aumenta a chance de reproduzir a disputa.
+</details>
+
+<details><summary>Para que serve o CountDownLatch no teste de concorrência?</summary>
+
+Para soltar todas as threads ao mesmo tempo. Sem ele, a primeira terminaria antes de a última começar e nunca haveria disputa pela chave.
+</details>
+
+<details><summary>Como explicar a Idempotency-Key numa entrevista em 30 segundos?</summary>
+
+"No ledger, um POST repetido por timeout criaria dois lançamentos. O cliente manda um header Idempotency-Key; eu guardo a chave com um hash do corpo, na mesma transação do lançamento. Mesma chave e mesmo hash: devolvo o resultado original. Hash diferente: 422. A chave primária resolve requisições simultâneas, com uma retentativa fora da transação, e a chave expira em 24 horas."
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
