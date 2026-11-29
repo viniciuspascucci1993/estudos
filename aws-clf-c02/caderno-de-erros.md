@@ -709,7 +709,16 @@ _Motivos dos erros de 26/10 a 09/11 estimados na revisão de 09/11; daqui em dia
 
 > Uma empresa transfere grandes volumes de dados todos os dias entre o data center e a AWS e precisa de banda consistente, sem passar pela internet pública. O que usar?
 
-**Resposta:** AWS Direct Connect
+**Resposta:** AWS Direct Connect _(eu marquei Global Accelerator)_
+
+**Global Accelerator não é ligação de data center:** ele acelera o acesso de **usuários finais** pela internet até a **sua aplicação** na AWS, entrando na rede da AWS mais perto deles, com **2 IPs fixos (anycast)** e failover entre regiões. Público na internet → app na AWS. Já Direct Connect e VPN ligam o **seu data center** à AWS.
+
+| Serviço | Liga o quê | Pista |
+|---|---|---|
+| **Direct Connect** | **data center ↔ AWS** | cabo dedicado, sem internet, consistente |
+| Site-to-Site VPN | data center ↔ AWS | túnel criptografado pela internet existente |
+| Global Accelerator | **usuários globais → app na AWS** | IPs estáticos anycast, rede da AWS, TCP/UDP, failover entre regiões |
+| CloudFront | usuários globais → conteúdo | cache nas edge locations (HTTP) |
 
 **Heads-up:** Essa é a 3ª vez. A regra de bolso: **procure a palavra "internet" no enunciado.**
 - "**sem** passar pela internet", "consistente", "dedicada", "grandes volumes todo dia" → **Direct Connect** (cabo próprio, do prédio até a AWS)
