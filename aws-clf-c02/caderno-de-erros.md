@@ -747,4 +747,47 @@ _Motivos dos erros de 26/10 a 09/11 estimados na revisão de 09/11; daqui em dia
 
 ---
 
+## Bloco misturado #4 (15 questões)
+
+- **Data:** 30/11/2026 · **Nota:** 87% (13/15) ✅ 2º resultado seguido ≥ 80% (critério: 3 seguidos)
+- Acertei: Global Accelerator, Direct Connect, Config, RDS (patches = AWS), Eficiência de desempenho, Spot, fatores de Região, preço do Lambda, DynamoDB, Redshift, SQS, CloudWatch, TAM dedicado.
+- Errei: Artifact (2ª vez seguida) e CAF People.
+
+### Bloco #4 Q3 · [2 — Conformidade] — motivo: _a confirmar_ (2ª vez com Artifact)
+
+> Uma empresa da área de saúde precisa revisar e aceitar o acordo BAA (HIPAA) com a AWS. Onde isso é feito?
+
+**Resposta:** AWS Artifact
+
+**Heads-up:** O Artifact tem **duas** funções, e a prova cobra as duas:
+1. **Relatórios:** baixar os documentos de auditoria **da AWS** (SOC, PCI, ISO);
+2. **Acordos:** revisar e **aceitar acordos** com a AWS, como o **BAA** (HIPAA, área de saúde).
+
+Regra de bolso: **documento ou acordo entre você e a AWS → Artifact.** Configuração dos seus recursos → Config. Evidências da sua auditoria → Audit Manager.
+
+**Palavras-chave:** "relatório SOC/PCI/ISO", "acordo", "BAA", "HIPAA", "documento de conformidade da AWS" → Artifact
+
+---
+
+### Bloco #4 Q7 · [1 — CAF] — motivo: _a confirmar_
+
+> No AWS Cloud Adoption Framework (CAF), qual perspectiva trata de treinamento, cultura e mudança organizacional?
+
+**Resposta:** People
+
+**Heads-up:** O CAF tem **6 perspectivas**, em dois grupos. As de **negócio** olham para a organização; as **técnicas** olham para a tecnologia.
+
+| Perspectiva | Grupo | Pista |
+|---|---|---|
+| **Business** | negócio | estratégia, resultados de negócio, investimento |
+| **People** | negócio | **pessoas, cultura, treinamento, mudança organizacional, liderança** |
+| **Governance** | negócio | riscos, custos, portfólio, conformidade da adoção |
+| **Platform** | técnico | arquitetura, infraestrutura, plataforma |
+| **Security** | técnico | segurança, identidade, proteção de dados |
+| **Operations** | técnico | operar, monitorar, saúde dos serviços |
+
+**Palavras-chave:** "treinamento", "cultura", "habilidades", "mudança organizacional", "capacitação" → People · "risco", "custo", "portfólio" → Governance
+
+---
+
 <!-- Próximas: copie o bloco de uma questão acima e preencha -->
