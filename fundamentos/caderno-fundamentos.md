@@ -1393,4 +1393,75 @@ Para soltar todas as threads ao mesmo tempo. Sem ele, a primeira terminaria ante
 
 ---
 
+## 17. Testes na prática, parte 1: escrevendo do zero
+
+**Praticado em:** 01/12/2026 · **No projeto:** ledger-service, branch `test/pratica-testes` · **Liga com:** testes (14), Idempotency-Key (16)
+
+### Resumo
+
+Três testes que faltavam no ledger, cada um de um tipo:
+
+| Teste | Tipo | Dublê | O que prova |
+|---|---|---|---|
+| `LancamentoResponseTest` | unitário puro | nenhum | a conversão domínio → DTO não perde nem troca campo |
+| `CriarLancamentoComRetentativaTest` | unitário | **mock** | o porteiro tenta de novo só com chave duplicada |
+| `ChaveIdempotenciaPersistenceAdapterTest` | integração | nenhum (Postgres real) | grava, busca, vazio quando não existe, falha com chave duplicada |
+
+**Receita para qualquer teste**
+1. **Nome:** `deve + comportamento + condição` (`deveTentarDeNovoQuandoChaveDuplicada`). Se quebrar, o nome diz o que parou de funcionar. "Sem bug" não diz nada.
+2. **AAA em comentários primeiro**, em português. O Assert precisa ser uma **lista concreta** ("id igual, data igual, quantidade igual..."), não o objetivo ("garantir que não perdeu nada").
+3. **`assertEquals(esperado, atual)`**: o esperado é o que você sabe que é verdade; o atual é o que o código produziu. Invertido, a mensagem de erro engana.
+4. **Mutação manual:** quebre o código de propósito (troque `getId()` por `UUID.randomUUID()`, troque o `return` do catch por `throw ex`). O teste **tem que ficar vermelho**. Se continuar verde, não protege nada.
+
+**Mockito**
+- `mock(Classe.class)` funciona com classe, não só interface.
+- Respostas em sequência: `when(...).thenThrow(new X(...)).thenReturn(valor)` (1ª chamada lança, 2ª devolve).
+- `verify(mock, times(2)).metodo(...)` confere quantas vezes foi chamado.
+- Aqui o mock é a escolha certa porque o comportamento testado **é a interação** ("tentou de novo?").
+
+**Exceções:** `assertThrows(X.class, () -> acao())` é **Act e Assert na mesma linha**; a ação vai dentro da lambda.
+
+**Preparação comum:** campos `final` na classe ou `@BeforeEach`; os dois funcionam porque o JUnit cria uma instância nova por teste (mock "zerado" em cada um).
+
+**Integração com banco**
+- `@SpringBootTest` + `@Import(TestcontainersConfiguration.class)`: sem elas, o `@Autowired` fica `null`.
+- Injetar a **porta**, não o adapter.
+- Chave estrangeira: para gravar uma chave, salvar antes um lançamento de verdade e usar o id dele.
+- Dados únicos por teste (`"chave-" + UUID.randomUUID()`): o banco é compartilhado.
+- O teste de chave duplicada **protege a correção do `Persistable`**: se o `isNew()` sumir, ele pega.
+
+### Armadilhas em que caí
+
+- Apaguei asserts sem perceber ao editar por partes (3 do lançamento, depois 3 da partida). Revisar o teste inteiro antes de rodar.
+- `assertEquals` com a ordem invertida, duas vezes.
+- Comparei `size()` com a lista inteira: compila (`Object`), mas falha.
+- **Sombreamento:** criei `service = mock(...)` dentro do teste, escondendo o campo usado pelo porteiro.
+- Usei `toString()` de um objeto onde precisava do texto da chave: devolve `ChaveIdempotencia@5e9f...`. Use o getter.
+- A "chave duplicada" com um `UUID.randomUUID()` novo não era duplicada. Reaproveitar o objeto ou usar `chave.getChave()`.
+- `@DisplayName` dizendo o contrário do teste ("quando chave for duplicada" no teste de "não é duplicada").
+
+### Perguntas
+
+<details><summary>Por que a ordem do assertEquals importa?</summary>
+
+Porque a mensagem de falha é "expected: X but was: Y". Com a ordem invertida, ela diz que o esperado era o valor errado e manda você procurar o bug no lugar errado.
+</details>
+
+<details><summary>Como saber se um teste realmente protege o código?</summary>
+
+Quebrando o código de propósito (mutação). Se o teste ficar vermelho, ele detecta o problema; se continuar verde, não protege nada. É o mutation testing feito à mão.
+</details>
+
+<details><summary>Quando o mock é melhor que o fake?</summary>
+
+Quando o comportamento que se quer provar é a própria interação, como "tentou de novo?" ou "não chamou o caso de uso?". Para verificar o resultado (o que foi guardado), o fake é melhor.
+</details>
+
+<details><summary>O que é sombreamento (shadowing) num teste?</summary>
+
+Declarar uma variável local com o mesmo nome de um campo. A local esconde o campo, e você acaba configurando um objeto diferente do que o código testado usa.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
