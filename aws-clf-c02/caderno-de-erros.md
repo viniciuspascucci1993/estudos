@@ -790,4 +790,47 @@ Regra de bolso: **documento ou acordo entre você e a AWS → Artifact.** Config
 
 ---
 
+## Bloco misturado #5 (15 questões)
+
+- **Data:** 02/12/2026 · **Nota:** 87% (13/15) ✅ **3º resultado seguido ≥ 80%: critério para agendar a prova atingido**
+- Acertei: Artifact (ISO 27001), CAF Governance, Inspector, GuardDuty, Secrets Manager, Cognito, instance store, Intelligent-Tiering, CloudFormation, edge locations, security group = cliente, Pricing Calculator, elasticidade.
+- Errei: IAM Identity Center e Availability Zone.
+
+### Bloco #5 Q6 · [2 — Identidade] — motivo: _a confirmar_
+
+> Os funcionários precisam de login único (SSO) em várias contas AWS, usando o diretório corporativo da empresa. O que usar?
+
+**Resposta:** AWS IAM Identity Center
+
+**Heads-up:** Três serviços de identidade, separados por **quem faz login**:
+
+| Serviço | Quem faz login | Pista |
+|---|---|---|
+| **IAM Identity Center** | **funcionários** | **SSO em várias contas AWS**, integra com o diretório corporativo (AD, Okta) |
+| Cognito | **usuários finais** de um app | cadastro/login em app web ou mobile, login social (Google, Facebook) |
+| IAM (usuários) | pessoas ou apps numa conta | credenciais de uma conta só; para várias contas, não escala |
+
+**Palavras-chave:** "funcionários", "várias contas", "SSO", "diretório corporativo", "força de trabalho" → Identity Center · "clientes do app", "mobile", "login com Google" → Cognito
+
+---
+
+### Bloco #5 Q11 · [3 — Infraestrutura global] — motivo: _a confirmar_
+
+> Como se chama um ou mais data centers isolados, com energia e rede próprias, dentro de uma Região da AWS?
+
+**Resposta:** Availability Zone (AZ)
+
+**Heads-up:** A infraestrutura global, do maior para o menor:
+
+| Conceito | O que é |
+|---|---|
+| **Região** | área geográfica (ex.: São Paulo, `sa-east-1`) com **várias AZs** |
+| **Availability Zone** | **um ou mais data centers isolados** dentro da Região, com energia, rede e refrigeração próprias, ligados por rede de baixa latência |
+| Local Zone | extensão de uma Região perto de uma cidade grande, para latência muito baixa |
+| Edge location | ponto de presença para **CloudFront** e Route 53 (cache e DNS), não roda EC2 |
+
+**Palavras-chave:** "data centers isolados dentro da Região" → AZ · "área geográfica" → Região · "cache perto do usuário" → edge location
+
+---
+
 <!-- Próximas: copie o bloco de uma questão acima e preencha -->
