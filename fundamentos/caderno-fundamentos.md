@@ -1464,4 +1464,99 @@ Declarar uma variável local com o mesmo nome de um campo. A local esconde o cam
 
 ---
 
+## 18. Rateio e saldo da conta: o método dos 4 passos e agregação no banco
+
+**Praticado em:** 05/12/2026 · **No projeto:** ledger-service, branches `feat/rateio` e `feat/saldo` · **Liga com:** partidas dobradas (domínio), testes (14, 17), adapter e testes de integração (11)
+
+### Resumo
+
+**Método dos 4 passos para qualquer lógica nova** (combinado depois de travar no rateio)
+1. **Resolver na mão, com números.** R$ 10,00 em 3 partes = 1000 centavos ÷ 3 → 333, 333, 333 e sobra 1.
+2. **Descrever os passos em português.** "Divide inteiro; pega o resto; dá 1 centavo a mais para as primeiras partes até o resto acabar."
+3. **Traduzir cada frase em uma linha de código.** `base = total / partes`, `resto = total % partes`, `base + (i < resto ? 1 : 0)`.
+4. **Rodar os testes.**
+
+E separar sempre: **código de teste verifica**, **código de produção faz**.
+
+**Rateio** (veio de uma sugestão no LinkedIn: dividir $10 em 3)
+- Centavos são `long`: nunca `double` para dinheiro.
+- O resto vai **centavo a centavo para as primeiras partes**: 334, 333, 333. A soma sempre fecha com o total.
+- Partes ≤ 0 → `IllegalArgumentException`.
+- Regra registrada como "Atualização (dez/2026)" no ADR-001: ADR aceito não se reescreve, ganha seção datada ou um ADR novo que o substitui.
+
+**Saldo da conta** (`GET /v1/contas/{contaId}/saldo`, ADR-003)
+- **Saldo não é armazenado:** é derivado das partidas. Uma fonte de verdade só, sem risco de saldo e partidas divergirem.
+- Convenção: **saldo = débitos − créditos**; positivo = devedor. Ativo e despesa aumentam com débito; passivo, patrimônio e receita aumentam com crédito.
+- Num lançamento, cada partida cai numa conta diferente. O **lançamento** fecha (débitos = créditos), mas **cada conta** não precisa fechar: é isso que dá saldo a ela. Exemplo: caixa D 5000 → saldo 5000; receita C 5000 → saldo −5000.
+- Conta sem partidas → **200 com zeros**, e não 404: o serviço ainda não tem plano de contas (evolução futura).
+- No domínio, o saldo é **calculado** (`getSaldoEmCentavos()`), não um campo. No response, é campo: o DTO é só uma fotografia para virar JSON.
+
+**Agregação no banco**
+```sql
+SELECT
+  CAST(COALESCE(SUM(CASE WHEN tipo = 'DEBITO'  THEN valor_em_centavos END), 0) AS BIGINT) AS "totalDebitos",
+  CAST(COALESCE(SUM(CASE WHEN tipo = 'CREDITO' THEN valor_em_centavos END), 0) AS BIGINT) AS "totalCreditos"
+FROM partidas WHERE conta_id = :contaId
+```
+- `SUM(CASE WHEN ...)`: dois totais numa leitura só.
+- `COALESCE(..., 0)`: `SUM` de nenhuma linha é `NULL`, não zero.
+- `CAST AS BIGINT`: no Postgres, `SUM` de `BIGINT` devolve `NUMERIC`. O cast vai **no resultado do SELECT**, nunca na coluna do WHERE (senão o índice não é usado; lição do lab 4).
+- Aliases entre aspas para casar com a projeção (`interface TotaisPorConta { Long getTotalDebitos(); ... }`) numa native query.
+- Somar no banco em vez de trazer todas as partidas para o Java: menos dados trafegando e o índice em `conta_id` trabalhando.
+
+**Camadas do endpoint e o teste de cada uma**
+
+| Camada | Classe | Teste |
+|---|---|---|
+| Domínio | `SaldoConta` | `SaldoContaTest` (positivo, zero, negativo) |
+| Porta de saída + adapter | `SaldoContaRepository` / `SaldoContaPersistenceAdapter` | integração com Postgres (Testcontainers) |
+| Caso de uso | `ConsultarSaldoService` | nenhum: só delega |
+| HTTP | `ContaController` + `SaldoResponse` | `@WebMvcTest(ContaController.class)` + `@MockitoBean` |
+
+- Record de response: **o nome do campo vira a chave do JSON**. `totalDebitoEmCentavos` (singular) quebra o `jsonPath("$.totalDebitosEmCentavos")`.
+- Controller depende da **interface** do caso de uso, não do service.
+- Id fora do formato UUID → 400 em ProblemDetail, de graça pelo `ResponseEntityExceptionHandler`. O `detail` ainda é técnico (melhorar na semana 5).
+
+**Postman:** pasta "Saldo da conta" com 4 cenários e `pm.test` em cada um. `{{$guid}}` é variável dinâmica embutida: gera um UUID novo a cada envio, ótimo para "conta sem movimento". Ids fáceis (`1111...`, `2222...`) ajudam no teste manual.
+
+### Armadilhas em que caí
+
+- Rateio: condição `partes > 0` invertida e `partes += base` (somando na variável errada). Foi o que motivou o método dos 4 passos.
+- Guardei o saldo como campo `final` no domínio. Saldo se **calcula** a partir dos totais.
+- No teste de integração, criei os lançamentos no Act em vez do Arrange, esqueci de salvar e fiz um lançamento com uma partida só (o domínio recusa).
+- No adapter, tentei montar o `SaldoConta` dentro da chamada da query. Primeiro pega os totais, depois monta o objeto.
+- `SaldoResponse` com nomes no singular e sem o `saldoEmCentavos`.
+- `ContaControllerTest` com `@WebMvcTest(LancamentoController.class)` (copiado) e `$.id` no lugar de `$.contaId`.
+- Imports sobrando no controller, de copiar do `LancamentoController` (Ctrl+Alt+O resolve).
+- Esperei "2" no saldo do caixa, esquecendo que o crédito do mesmo lançamento foi para **outra** conta.
+
+### Perguntas
+
+<details><summary>Por que o saldo não é uma coluna na tabela?</summary>
+
+Porque seria uma segunda fonte de verdade. As partidas já dizem tudo; um saldo guardado pode divergir delas (bug, concorrência, estorno mal feito). Derivar das partidas garante consistência. Se um dia a soma ficar lenta, a evolução é um snapshot periódico, não trocar a fonte de verdade.
+</details>
+
+<details><summary>Por que COALESCE e CAST na query de saldo?</summary>
+
+`SUM` de zero linhas devolve `NULL`, e o `COALESCE` troca por 0. No Postgres, `SUM` de `BIGINT` devolve `NUMERIC`, e o `CAST AS BIGINT` faz o resultado caber num `Long` do Java. O cast vai no resultado, não na coluna do WHERE, para não matar o índice.
+</details>
+
+<details><summary>Se o lançamento fecha, por que a conta tem saldo?</summary>
+
+Porque o débito e o crédito caem em contas diferentes. Débitos = créditos vale para o lançamento inteiro; cada conta individual acumula só o seu lado.
+</details>
+
+<details><summary>Por que conta sem movimento devolve 200 com zeros e não 404?</summary>
+
+Sem plano de contas, o serviço não sabe se uma conta "existe": só sabe se ela tem partidas. Uma conta sem partidas tem saldo zero, o que é uma resposta válida. O 404 fica para quando existir cadastro de contas.
+</details>
+
+<details><summary>Como distribuir o resto num rateio de centavos?</summary>
+
+Divisão inteira para a base, `%` para o resto, e 1 centavo a mais para as primeiras partes até o resto acabar. A soma sempre fecha com o total, sem perder nem inventar centavo.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
