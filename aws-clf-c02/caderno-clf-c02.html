@@ -1001,6 +1001,97 @@ Regra de bolso: **documento ou acordo entre você e a AWS → Artifact.** Config
 
 ---
 
+## Simulado completo #1 — 65 questões, 90 min
+
+- **Data:** 07/12/2026 · **Nota:** **80% (52/65)** ✅ critério atingido, sem margem · **Tempo:** 56 min 19 s de 90
+- **Por domínio:** Conceitos de nuvem 81% (13/16) · Segurança e conformidade 85% (17/20) · **Tecnologia e serviços 73% (16/22)** · Faturamento 86% (6/7)
+- **Decisão:** agendar a prova para a semana de **01/02/2027**. **Simulado definitivo (#2) na segunda 18/01**: ≥ 80% mantém a data; abaixo disso, reagendar.
+- **Padrão dos 13 erros:**
+  - **7 são pares de serviços parecidos** (sei os dois, troco um pelo outro): Budgets × Cost Explorer, Multi-AZ × réplica de leitura, security group × WAF, Audit Manager × Artifact, ELB × Auto Scaling, SNS × SQS, GuardDuty × Inspector.
+  - **2 são de infraestrutura global**, de novo: definição de AZ (2ª vez seguida; marquei a definição de **Região**) e edge location do CloudFront.
+  - **3 são de frameworks decorados**: pilar do Well-Architected, perspectiva do CAF (Governança: acertei no Bloco #5, errei aqui) e vantagem da nuvem.
+  - **1 é de classe de armazenamento**: Deep Archive (acertei no Bloco #3, errei aqui).
+- **Alerta:** o Artifact virou **ímã**. Aprendi tanto que agora marco Artifact para qualquer coisa de auditoria. Pergunta de controle: **é documento DA AWS ou evidência DA MINHA conta?**
+- **Usar o tempo que sobra:** terminei com 34 min livres. Na prova real, revisar todas as marcadas e as de "par parecido".
+
+### Simulado #1 · Pares de serviços parecidos — motivo: confundi serviços
+
+**Q10 [4]** Gráficos dos custos dos últimos 12 meses, filtrando por serviço e tag → **Cost Explorer** _(marquei Budgets)_
+**Q11 [3]** Failover automático do RDS para standby em outra AZ → **RDS Multi-AZ** _(marquei réplicas de leitura)_
+**Q24 [2]** Firewall stateful no nível da instância → **Security group** _(marquei WAF)_
+**Q28 [2]** Coletar evidências continuamente dos meus recursos para auditoria PCI → **Audit Manager** _(marquei Artifact)_
+**Q33 [3]** Distribuir tráfego entre instâncias e mandar só para as saudáveis → **Elastic Load Balancing** _(marquei Auto Scaling)_
+**Q39 [3]** Avisar vários assinantes ao mesmo tempo (e-mail, SMS, Lambda) → **SNS** _(marquei SQS)_
+**Q58 [2]** Detectar ameaças analisando CloudTrail, VPC Flow Logs e DNS → **GuardDuty** _(marquei Inspector)_
+
+**Heads-up:** cada par tem **um verbo** que separa os dois. Decore o verbo, não a descrição.
+
+| Par | Um faz... | O outro faz... |
+|---|---|---|
+| Cost Explorer × Budgets | **analisa** o passado em gráficos | **alerta** quando passa do limite que eu defino |
+| Multi-AZ × réplica de leitura | **failover** (disponibilidade), standby que não atende leitura | **escala leituras** (desempenho), sem failover automático |
+| Security group × NACL × WAF | **instância**, stateful, só permite | **sub-rede**, stateless, permite e nega · WAF: **conteúdo HTTP** (SQL injection, XSS) |
+| Audit Manager × Artifact | **evidências da MINHA conta** para a minha auditoria | **documentos e acordos DA AWS** (SOC, PCI, BAA) |
+| ELB × Auto Scaling | **distribui** o tráfego e checa saúde | **ajusta a quantidade** de instâncias |
+| SNS × SQS | **publica para todos** os assinantes (fan-out, push) | **enfileira** para um consumidor processar (pull, desacoplar) |
+| GuardDuty × Inspector | **ameaças** em andamento, lendo **logs** | **vulnerabilidades** (CVEs) no software, varrendo EC2/ECR/Lambda |
+
+**Palavras-chave:** "gráficos", "histórico", "analisar" → Cost Explorer · "failover", "standby", "alta disponibilidade" → Multi-AZ · "stateful", "instância" → security group · "evidências", "framework", "minha auditoria" → Audit Manager · "distribuir tráfego", "saudáveis" → ELB · "vários assinantes", "ao mesmo tempo", "fan-out" → SNS · "logs", "atividade maliciosa", "ameaça" → GuardDuty · "CVE", "vulnerabilidade" → Inspector
+
+---
+
+### Simulado #1 · Infraestrutura global — motivo: confundi conceitos (AZ: 2ª vez seguida)
+
+**Q12 [3]** Definição de Zona de Disponibilidade → **um ou mais data centers isolados dentro de uma Região** _(marquei "área geográfica com vários data centers", que é a definição de Região)_
+**Q61 [3]** O que o CloudFront usa para fazer cache perto dos usuários → **edge locations** _(marquei Zonas de Disponibilidade)_
+
+**Heads-up:** pense numa **boneca russa**: a Região (**área geográfica**) contém as AZs (**data centers**). As edge locations ficam **fora** dessa caixa, espalhadas pelas cidades, e não rodam EC2: só cache (CloudFront) e DNS (Route 53).
+- "**área geográfica**" → Região
+- "**data center(s) isolado(s) DENTRO da Região**" → AZ
+- "**perto do usuário**", "**cache**", "CloudFront" → edge location
+
+---
+
+### Simulado #1 · Frameworks e vantagens — motivo: decorado pela metade
+
+**Q18 [1]** Mudanças pequenas, frequentes e reversíveis; operações como código → **Excelência operacional** _(marquei Sustentabilidade)_
+**Q26 [1]** CAF: orquestrar iniciativas, maximizar benefícios, minimizar riscos, portfólio → **Governança** _(marquei Segurança)_
+**Q50 [1]** Black Friday: comprava servidores para o pico e ficavam ociosos → **Parar de adivinhar a capacidade** _(marquei economias de escala)_
+
+**Heads-up:**
+
+| Pilar do Well-Architected | Palavra que decide |
+|---|---|
+| **Excelência operacional** | **operações como código, mudanças pequenas e reversíveis, runbooks, aprender com falhas** |
+| Segurança | identidade, rastreabilidade, criptografia |
+| Confiabilidade | recuperar de falhas, escalar para a demanda |
+| Eficiência de desempenho | tipo certo de recurso, serverless, experimentar |
+| Otimização de custos | pagar só o que usa, eliminar desperdício |
+| Sustentabilidade | **impacto ambiental** |
+
+- **CAF:** "risco", "portfólio", "benefícios", "orquestrar" → **Governança**. Segurança é **técnica** (identidade, proteção de dados); a pergunta não falava de nada técnico.
+- **Vantagens:** economias de escala = **preço menor porque a AWS é grande** (o problema é o preço). Parar de adivinhar = **capacidade ociosa ou faltando** (o problema é o dimensionamento). Na Q50 o problema era servidor **ocioso**.
+
+---
+
+### Simulado #1 · Armazenamento — motivo: não li a restrição com atenção
+
+**Q5 [3]** Logs por 10 anos, menor custo, quase nunca lidos, recuperação em até 48 h → **S3 Glacier Deep Archive** _(marquei Standard-IA)_
+
+**Heads-up:** "**menor custo possível**" + "**horas para recuperar é aceitável**" = a classe mais fria. O Standard-IA é para acesso raro, mas com **leitura imediata** (milissegundos), e por isso custa mais.
+
+| Classe | Acesso | Recuperação |
+|---|---|---|
+| Standard | frequente | imediata |
+| Standard-IA | raro, mas precisa na hora | imediata |
+| Glacier Instant Retrieval | trimestral, na hora | milissegundos |
+| Glacier Flexible Retrieval | 1–2 vezes por ano | minutos a horas |
+| **Glacier Deep Archive** | **quase nunca, anos de retenção** | **até 12 h (48 h no bulk)** |
+
+**Palavras-chave:** "anos", "auditoria/conformidade", "menor custo", "horas é aceitável" → Deep Archive · "raro, mas imediato" → Standard-IA
+
+---
+
 <!-- Próximas: copie o bloco de uma questão acima e preencha -->
 </script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
