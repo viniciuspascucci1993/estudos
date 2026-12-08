@@ -1598,12 +1598,67 @@ Divisão inteira para a base, `%` para o resto, e 1 centavo a mais para as prime
 - **Por que `@RepeatedTest(10)`:** corrida é **não determinística**. Uma execução verde pode ter sido sorte, porque as threads podem não ter colidido. Repetir aumenta a chance de pegar o problema.
 - **Por que timeout no `get`:** se algo travar (deadlock), o teste falha em 10 s em vez de ficar pendurado para sempre.
 
+**Prática: teste novo escrito do zero** (PR #10, branch `test/concorrencia-corpo-diferente`)
+
+Cenário: 10 threads, **mesma chave**, 5 com corpo de 5000 e 5 com corpo de 7000. Não dá para saber quem vence a corrida, mas a conta sempre fecha:
+
+| Grupo | Threads | Resultado |
+|---|---|---|
+| a vencedora | 1 | cria o lançamento |
+| mesmo corpo da vencedora | 4 | replay, mesmo id |
+| corpo diferente | 5 | `ChaveIdempotenciaConflitoException` |
+| **total** | **10** | **5 sucessos, 5 conflitos, 1 partida no caixa** |
+
+```java
+// Arrange: UMA chave, DOIS comandos
+var chave = "chave-" + UUID.randomUUID();
+var comando5000 = new CriarLancamentoCommand(chave, /* D caixa 5000 / C receita 5000 */);
+var comando7000 = new CriarLancamentoCommand(chave, /* D caixa 7000 / C receita 7000 */);
+
+// Act: metade com cada comando
+for (int i = 0; i < requisicoes; i++) {
+    var comandoDaVez = i < requisicoes / 2 ? comando5000 : comando7000;
+    resultados.add(executor.submit(() -> { largada.await(); return criarLancamento.criar(comandoDaVez); }));
+}
+largada.countDown();
+
+// Assert, parte 1: separar sucessos e conflitos
+for (Future<Lancamento> resultado : resultados) {
+    try {
+        sucessos.add(resultado.get(10, TimeUnit.SECONDS));
+    } catch (ExecutionException e) {
+        assertInstanceOf(ChaveIdempotenciaConflitoException.class, e.getCause());
+        conflitos++;
+    }
+}
+// Assert, parte 2: conferir
+assertEquals(5, sucessos.size());
+assertEquals(5, conflitos);
+UUID primeiroId = sucessos.get(0).getId();          // da lista de SUCESSOS, nunca resultados.get(0)
+for (Lancamento sucesso : sucessos) assertEquals(primeiroId, sucesso.getId());
+assertEquals(1, partidasDoCaixa);                    // COUNT(*) FROM partidas WHERE conta_id = caixa
+```
+
+- **Chave numa variável:** com `"chave-" + UUID.randomUUID()` dentro de cada comando, cada um ganha uma chave diferente, e não há conflito.
+- **Ternário:** `condição ? seVerdade : seFalso`. `requisicoes / 2` diz "metade" melhor que um 5 solto.
+- **Lambda só aceita variável que não muda:** o `i` muda a cada volta, então o comando é escolhido **antes** do `submit`, numa variável nova (`comandoDaVez`).
+- **Pedido × resposta:** o `comandoDaVez` é o que **entrou** (e só existe no loop). No Assert, o que **saiu** está no `Future`.
+- **`ExecutionException` é embalagem:** o `get` relança a exceção da thread embrulhada; o motivo real está em `getCause()`.
+- **`assertInstanceOf`** (JUnit 5.8+): garante que a causa é o conflito esperado. Sem ele, qualquer erro (até um bug) contaria como conflito. Melhor que `assertTrue(x instanceof Y)`, porque a mensagem diz qual tipo chegou.
+- **Mutações mortas:** assert com `2` → vermelho; `if` do hash comentado no service → vermelho (`expected: <5> but was: <10>`, porque todas viram replay). Sequência: verde → mutação (vermelho) → desfaz → verde.
+
+**Teste genérico demais (visto em empresas):** `assertThrows(Exception.class, ...)`, `catch (Exception e) {}`, teste sem assert, testar o próprio mock, `assertNotNull` onde importava o valor, teste feito para bater meta de cobertura. Cobertura mede o que **rodou**, não o que foi **verificado**; a mutação revela o teste que não protege.
+
 ### Armadilhas em que caí
 
 - Achei que gravava "a segunda". Grava a que fizer **commit primeiro**.
 - Chamei de lost update. Não é: o banco recusa com erro, não sobrescreve em silêncio.
 - Pensei em "chave A e chave B" no Arrange. Precisa ser **a mesma chave**, senão não há conflito.
 - Pensei em conferir status HTTP, mas o teste chama o caso de uso direto; o equivalente é "nenhuma exceção".
+- Copiei `resultados.get(0).get(...)` do teste anterior. A thread 0 usa o comando de 5000: se uma de 7000 vencer, ela cai em conflito e o teste falha sem haver bug. Seria um **teste intermitente (flaky)**. O primeiro id vem da lista de sucessos.
+- Achei que seriam 10 lançamentos no banco, contradizendo a minha própria resposta de que só 1 thread cria. E esperei 2 partidas no caixa: o lançamento tem 2 partidas, mas só 1 é do caixa.
+- Escrevi o ternário com a ordem trocada (`i : a ? b`).
+- Pensei em usar o `comandoDaVez` no Assert. Ele é o pedido e só existe dentro do loop; a resposta está no `Future`.
 
 ### Perguntas
 
@@ -1625,6 +1680,16 @@ Porque o id igual só prova o que as threads receberam. Um bug poderia gravar um
 <details><summary>Por que repetir o teste 10 vezes?</summary>
 
 Concorrência é não determinística: numa execução as threads podem nem colidir. Repetir aumenta a chance de reproduzir a corrida e pegar o bug.
+</details>
+
+<details><summary>Num teste de concorrência em que não se sabe quem vence, como escrever asserts que não fiquem intermitentes?</summary>
+
+Conferindo o que vale para qualquer vencedor: quantidades (5 sucessos, 5 conflitos, 1 registro no banco) e propriedades do grupo (todos os sucessos com o mesmo id). Nunca depender de uma thread fixa, como `resultados.get(0)`, porque o resultado dela muda conforme quem vence.
+</details>
+
+<details><summary>Por que usar assertInstanceOf no catch da ExecutionException?</summary>
+
+Porque a ExecutionException só embrulha a exceção real da thread. Sem conferir o `getCause()`, qualquer erro, até um bug, seria contado como o conflito esperado, e o teste ficaria verde com o sistema quebrado.
 </details>
 
 ---
