@@ -1559,4 +1559,74 @@ Divisão inteira para a base, `%` para o resto, e 1 centavo a mais para as prime
 
 ---
 
+## 19. Testes na prática, parte 2: concorrência
+
+**Praticado em:** 08/12/2026 · **No projeto:** ledger-service, `IdempotenciaConcorrenciaTest` · **Liga com:** Idempotency-Key (16), testes na prática (17)
+
+### Resumo
+
+**Passo 1: na mão.** Duas requisições com a **mesma** `Idempotency-Key`, ao mesmo tempo:
+
+| Momento | Thread A | Thread B |
+|---|---|---|
+| t1 | SELECT → não encontra | SELECT → não encontra |
+| t2 | INSERT lançamento + chave | INSERT lançamento + chave |
+| t3 | **commit OK** | **erro de PK → rollback** (o lançamento dela também some) |
+| t4 | devolve o lançamento | `CriarLancamentoComRetentativa` tenta de novo → SELECT **encontra** → replay → **mesmo id da A** |
+
+- Grava **quem fizer commit primeiro**; a PK faz o banco **recusar** a outra (`DataIntegrityViolationException`).
+- **Não é lost update.** Lost update = duas atualizações na mesma linha, uma sobrescreve a outra **em silêncio**. Aqui o banco **recusa e avisa**.
+- Chave e lançamento na **mesma transação**: ou grava os dois, ou nenhum. Sem isso, sobraria lançamento duplicado.
+- A retentativa é uma **classe separada** porque precisa de **outra transação** (proxy do `@Transactional`; a primeira já morreu no rollback).
+
+**Passo 2: o teste em português**
+- **Arrange:** **uma** chave compartilhada por todas as threads (com chaves diferentes não há conflito, e o teste não prova nada); várias threads prontas; **largada única**.
+- **Assert:** nenhuma thread com erro; **todas com o mesmo id**; **só 1 registro no banco**, contando direto na tabela (o id igual não garante que não sobrou lixo).
+
+**Passo 3: cada frase no código**
+
+| Frase | Código |
+|---|---|
+| uma chave só | `new CriarLancamentoCommand("chave-" + UUID.randomUUID(), ...)` criado **uma vez**, fora do loop |
+| várias threads | `Executors.newFixedThreadPool(10)` + `executor.submit(...)` no loop |
+| largada única | `CountDownLatch(1)`: cada thread faz `largada.await()` e o teste dispara todas com `largada.countDown()` |
+| nenhuma com erro | `future.get(10, SECONDS)`: se a thread lançou exceção, o `get` relança e o teste falha |
+| mesmo id | `assertEquals(primeiroId, resultado.get(...).getId())` para cada future |
+| só 1 no banco | `jdbcTemplate.queryForObject("SELECT COUNT(*) ...")` + `assertEquals(1, ...)` |
+
+- **Por que contar as partidas do caixa funciona:** o `caixa` é um `UUID.randomUUID()` novo em cada teste, então só esse teste usa essa conta. 1 partida no caixa = 1 lançamento.
+- **Por que `@RepeatedTest(10)`:** corrida é **não determinística**. Uma execução verde pode ter sido sorte, porque as threads podem não ter colidido. Repetir aumenta a chance de pegar o problema.
+- **Por que timeout no `get`:** se algo travar (deadlock), o teste falha em 10 s em vez de ficar pendurado para sempre.
+
+### Armadilhas em que caí
+
+- Achei que gravava "a segunda". Grava a que fizer **commit primeiro**.
+- Chamei de lost update. Não é: o banco recusa com erro, não sobrescreve em silêncio.
+- Pensei em "chave A e chave B" no Arrange. Precisa ser **a mesma chave**, senão não há conflito.
+- Pensei em conferir status HTTP, mas o teste chama o caso de uso direto; o equivalente é "nenhuma exceção".
+
+### Perguntas
+
+<details><summary>Por que o teste de concorrência precisa de uma largada única?</summary>
+
+Sem ela, cada thread começa quando fica pronta, e a primeira pode terminar antes da segunda começar. Aí não há corrida e o teste passa sem provar nada. O `CountDownLatch(1)` segura todas no `await()` até o `countDown()` soltar todas juntas.
+</details>
+
+<details><summary>Qual a diferença entre o que aconteceu aqui e um lost update?</summary>
+
+No lost update, duas atualizações na mesma linha se sobrescrevem em silêncio e um dado some sem erro. Aqui a PK faz o banco recusar a segunda gravação com erro explícito; a transação perdedora sofre rollback e a retentativa transforma o erro em replay.
+</details>
+
+<details><summary>Por que contar no banco, se todas as threads já devolveram o mesmo id?</summary>
+
+Porque o id igual só prova o que as threads receberam. Um bug poderia gravar um segundo lançamento e mesmo assim devolver o id do primeiro. A contagem direta na tabela é a prova de que não sobrou duplicata.
+</details>
+
+<details><summary>Por que repetir o teste 10 vezes?</summary>
+
+Concorrência é não determinística: numa execução as threads podem nem colidir. Repetir aumenta a chance de reproduzir a corrida e pegar o bug.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
