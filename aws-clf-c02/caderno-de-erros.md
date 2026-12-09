@@ -924,4 +924,47 @@ Regra de bolso: **documento ou acordo entre você e a AWS → Artifact.** Config
 
 ---
 
+## Bloco misturado #6 — pares parecidos + Tecnologia (15 questões)
+
+- **Data:** 09/12/2026 · **Nota:** 87% (13/15)
+- Acertei: Auto Scaling (quantidade), SQS (fila), Macie, Artifact (ISO 27001, sem cair no ímã), Budgets, AZ (alta disponibilidade dentro da Região), e todos os serviços novos: Athena, Kinesis, API Gateway, EKS, Storage Gateway, ElastiCache, Outposts.
+- Errei: réplica de leitura × Multi-AZ e NACL × security group, **os dois pares que eu tinha errado no simulado, agora com o erro invertido**.
+- **Padrão: efeito pêndulo.** Depois de estudar um par, passo a marcar o lado que acabei de aprender, mesmo quando é o outro. Já tinha acontecido com o Artifact. A cura não é decorar o lado novo: é perguntar **qual é o problema** antes de olhar as opções.
+
+### Bloco #6 Q1 · [3 — Bancos de dados] — motivo: efeito pêndulo (inverso do simulado #1)
+
+> Relatórios pesados de fim de mês estão deixando lento o banco RDS de produção, porque disputam leitura com a aplicação. A empresa quer desviar essas consultas para outra cópia do banco. O que usar?
+
+**Resposta:** Réplicas de leitura do RDS _(marquei Multi-AZ; no simulado #1 tinha marcado réplica onde era Multi-AZ)_
+
+**Heads-up:** "lento" e "desviar consultas" = **desempenho de leitura**. Nada fala em falha.
+
+| O problema é... | Resposta |
+|---|---|
+| o banco **cair** (falha, disponibilidade) | **Multi-AZ**: standby síncrono, failover automático, **não atende leitura** |
+| o banco **ficar lento** por excesso de leitura | **Réplica de leitura**: cópia assíncrona que **atende consultas** |
+
+**Palavras-chave:** "lento", "relatórios", "consultas", "escalar leitura", "BI" → réplica de leitura · "falha", "failover", "standby", "alta disponibilidade", "outra AZ" → Multi-AZ
+
+---
+
+### Bloco #6 Q7 · [2 — Rede / firewall] — motivo: efeito pêndulo (inverso do simulado #1)
+
+> A equipe de segurança precisa BLOQUEAR explicitamente uma faixa de IPs suspeita para todas as instâncias de uma sub-rede. Qual recurso permite uma regra de negação nesse nível?
+
+**Resposta:** Network ACL _(marquei grupo de segurança; no simulado #1 tinha marcado WAF onde era grupo de segurança)_
+
+**Heads-up:** duas palavras decidem: "**sub-rede**" e "**bloquear/negar**". O security group atua na **instância** e **só tem regras de permissão**: não existe "negar" num security group. Para bloquear um IP específico, só a NACL.
+
+| | Security group | Network ACL |
+|---|---|---|
+| Nível | **instância** (ENI) | **sub-rede** |
+| Estado | **stateful** (retorno liberado sozinho) | **stateless** (regra de ida e de volta) |
+| Regras | **só permitir** | **permitir e negar** |
+| Avaliação | todas as regras | em ordem numérica, a primeira que casar |
+
+**Palavras-chave:** "negar", "bloquear IP", "sub-rede", "stateless" → NACL · "instância", "stateful", "permitir porta" → security group
+
+---
+
 <!-- Próximas: copie o bloco de uma questão acima e preencha -->
