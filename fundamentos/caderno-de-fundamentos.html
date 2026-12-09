@@ -1856,6 +1856,85 @@ Porque a ExecutionException só embrulha a exceção real da thread. Sem conferi
 
 ---
 
+## 20. Lab 5 guiado: poison message no Kafka ("o cliente pagou, mas o pedido não libera")
+
+**Praticado em:** 09/12/2026 (quarta de folga, adiantando a quinta) · **Formato:** lab guiado, eu preenchendo o template com múltipla escolha · **Liga com:** Lab 4 (15), mensageria e idempotência, migrations/expand-contract (8)
+
+### Resumo
+
+**Cenário:** `pagamentos-service` (produtor) publica `PagamentoConfirmado` no tópico `pagamentos.confirmados` (6 partições, chave = `merchantId`). `notificacoes-service` (consumidor) envia push ao cliente e o **webhook que libera o pedido** na loja. Deploy da v2.4 (parcelado) às 14:05; desde 14:20, **só a partição 3** com lag subindo (8.540), pods saudáveis, CPU 8%, o mesmo erro a cada segundo: `Cannot deserialize value of type long from String "150.00"`.
+
+**Template preenchido**
+
+| Fase | Resposta |
+|---|---|
+| **Impacto** | Desde 14:20, ~170 pagamentos/min (partição 3, ~1/6 do total) sem push e sem webhook. Lag 8.540 e subindo. Lojistas dessa partição não liberam pedidos já pagos. Piorando. **Dinheiro envolvido** (cliente debitado sem produto → pagamento em dobro, chargeback): severidade alta. Os mesmos lojistas estão 100% afetados. |
+| **O que mudou** | Deploy do **produtor** v2.4 às 14:05. Consumidor sem deploy há 12 dias. Atraso até 14:20 = tempo até o primeiro parcelado. **O atraso não inocenta o deploy; o lugar do sintoma não é o lugar da causa.** |
+| **Mitigação** | 1) Desligar o parcelado (flag) **ou** rollback para v2.3: para de chegar mensagem quebrada. 2) **Guardar** a mensagem do offset 1204331 e mover o consumidor para o offset seguinte: destrava a fila. São **duas ações independentes**: o rollback não tira do tópico a mensagem que já está lá. Custo: parcelado fora do ar no piloto; 1 notificação atrasada até o reprocessamento manual. |
+| **Hipótese** | Valor em texto → consumidor falha ao desserializar → **retentativa sem limite** da mesma mensagem (**poison message**) → ordem garantida na partição = nada atrás anda (**head-of-line blocking**) → só a partição 3 para. Pods saudáveis porque tentar de novo é barato. |
+| **Evidência** | Mensagem do offset (grupo separado): `"tipo": "PARCELADO"`, `"valor": "150.00"`. Config: `FixedBackOff(1000L, UNLIMITED_ATTEMPTS)`, sem DLQ (explica o log a cada 1 s). Diff: `long valorEmCentavos` virou `BigDecimal` serializado como texto. |
+| **Gatilho × causa raiz** | Gatilho: primeiro parcelado (14:20). Causa raiz: quebra de contrato do evento. Fator contribuinte: retentativa infinita sem DLQ, que transformou uma mensagem ruim numa partição inteira parada. |
+| **Prevenção** | Resiliência: tentativas limitadas (3, backoff exponencial) + **DLQ** + alerta na DLQ. Teste: **teste de contrato** no CI. Detecção: **alerta de consumer lag por partição** (teria avisado ~14:25, não 15:10 pelo suporte). Design/deploy: **evolução compatível do contrato** (campo novo, expand/contract de eventos). |
+
+**Regras que levo**
+- **Lag subindo** = consumidor parado. Lag alto **descendo** = só atraso, recuperando.
+- **Uma partição só** parada com pods saudáveis = mensagem específica, não capacidade.
+- Mais pods **não ajudam**: cada partição é lida por **um** consumidor do grupo. Reiniciar volta ao **mesmo offset** e trava de novo.
+- **Nunca** `--to-latest` no grupo em produção para "ver se some": pula **todas** as mensagens pendentes e transforma atraso em **perda silenciosa**. Pular só o offset ruim, depois de guardá-lo.
+- Evidência segura: ler a mensagem com `kafka-console-consumer` num **grupo separado**.
+- Evento é contrato público, como a API: **não muda tipo de campo**. Adiciona campo novo, mantém o antigo até todos os consumidores migrarem.
+- DLQ sem alerta é lixeira silenciosa: precisa de alerta e de processo de reprocessamento.
+
+**Propostas descartadas**
+- Mais partições: a mensagem ruim trava a partição em que cair, seja de 6 ou de 24.
+- Proibir mudanças no evento: o produto precisa evoluir; o certo é evoluir de forma compatível.
+- Reiniciar pods a cada hora: volta ao mesmo offset e trava de novo.
+- Desligar o log de erro: esconde o sintoma. O certo é parar a retentativa infinita (que gera o log).
+
+### Armadilhas em que caí
+
+- Primeiro impulso na mitigação: só o rollback (A). Ele não tira do tópico a mensagem que já está lá.
+- Escrevi que o rollback "destrava" a partição: são ações independentes.
+- Disse que o custo da mitigação era perda financeira: as mitigações **evitam** perda; o custo é funcionalidade fora do ar e notificação atrasada.
+- Chamei de "gargalo": nada estava lento (CPU 8%). Foi **quebra de contrato**.
+- Na hipótese, faltou a peça da **retentativa infinita**: um erro sozinho não trava; o que trava é tentar de novo para sempre.
+- Expliquei o perigo do `--to-latest` como "não resolve". O perigo real é pular as 8.540 mensagens pendentes.
+- Na evidência, listei ações em vez do que esperava **encontrar**.
+
+### Perguntas
+
+<details><summary>Por que o rollback do produtor não resolve um poison message sozinho?</summary>
+
+Porque ele só impede que cheguem mensagens novas no formato quebrado. A mensagem que já está no tópico continua lá, e o consumidor continua travado nela. É preciso também guardá-la e pular aquele offset.
+</details>
+
+<details><summary>O que é head-of-line blocking no Kafka?</summary>
+
+Como a ordem é garantida dentro da partição, o consumidor não processa a mensagem seguinte enquanto não conclui a atual. Uma mensagem que nunca é processada com sucesso trava todas as que estão atrás dela na mesma partição.
+</details>
+
+<details><summary>Por que subir mais pods do consumidor não ajuda?</summary>
+
+Porque cada partição é atribuída a um único consumidor do grupo. Um pod a mais não pode ler a partição 3 em paralelo, nem passar na frente da mensagem travada.
+</details>
+
+<details><summary>Por que nunca resetar o grupo para o final do tópico durante o incidente?</summary>
+
+Porque pula todas as mensagens pendentes, não só a quebrada. O erro some, mas milhares de pagamentos ficam sem webhook para sempre, sem ninguém saber quais: atraso vira perda silenciosa.
+</details>
+
+<details><summary>Como evoluir um evento sem quebrar consumidores?</summary>
+
+Adicionando campos novos (opcionais) em vez de mudar o tipo ou remover os existentes, mantendo o antigo até todos os consumidores migrarem (expand/contract), e validando com teste de contrato ou schema registry no CI.
+</details>
+
+<details><summary>Qual alerta teria pegado esse incidente mais cedo?</summary>
+
+Consumer lag por partição subindo por mais de alguns minutos. Teria disparado por volta de 14:25, em vez de o time descobrir às 15:10 pelo suporte.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
 </script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
