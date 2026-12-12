@@ -1935,6 +1935,166 @@ Consumer lag por partição subindo por mais de alguns minutos. Teria disparado 
 
 ---
 
+## 21. Extrato com paginação por cursor (ledger, semana 4)
+
+**Praticado em:** 11/12 (teoria, à noite) e 12/12/2026 (código) · **No projeto:** ledger-service, branch `feat/extrato`, PR #11 · **Liga com:** índices (Lab 4), saldo (18), testes de concorrência (19), migrations (8)
+
+### Resumo
+
+**Por que não `OFFSET`** (resolvido na mão)
+- `LIMIT 3 OFFSET 3` pula **posições**. Página 1 = L10, L9, L8. Entra o L11 no topo → todos descem uma posição → página 2 = **L8**, L7, L6. O L8 aparece duas vezes (num extrato, parece cobrança em dobro). Se um item sair, outro **some**.
+- Página funda: `OFFSET 15000` lê e descarta 15 mil linhas para devolver 3.
+
+**Offset × cursor: depende do caso**
+
+| Offset (`Pageable`) serve quando | Cursor serve quando |
+|---|---|
+| tabela pequena/média, dados mudam pouco | dados entram o tempo todo (extrato, feed, logs) |
+| precisa pular para a página 7 ou mostrar total | volume grande, "carregar mais"/rolagem infinita |
+| tela administrativa, back-office | API pública (Slack, GitHub, Shopify) |
+
+Custos do cursor: não pula página, sem total, exige ordenação estável e índice.
+
+**O cursor = `criado_em` + `id` do último item visto**
+- `criado_em` dá a **ordem**; `id` **desempata** horários iguais.
+- Só o id não serve: UUID é aleatório, sem ordem de tempo. Só a data também não: dois itens no mesmo instante fazem a página pular ou repetir.
+- É o marcador de livro: fica na **última página lida**, não na próxima.
+
+**Condição "depois do cursor"** (ordem decrescente → "depois" = **menor**)
+> entra se `criado_em` < cursor **OU** (`criado_em` = cursor **E** `id` < id do cursor)
+
+No Postgres: `(criado_em, id) < (:cursorCriadoEm, :cursorId)`, a comparação de linha, que usa o índice composto direto.
+
+```sql
+-- Página 1
+SELECT * FROM partidas WHERE conta_id = :contaId
+ORDER BY criado_em DESC, id DESC LIMIT :limite;
+-- Páginas seguintes
+SELECT * FROM partidas WHERE conta_id = :contaId
+  AND (criado_em, id) < (:cursorCriadoEm, :cursorId)
+ORDER BY criado_em DESC, id DESC LIMIT :limite;
+```
+
+**Regra: índice, cursor e `ORDER BY` com as mesmas colunas, na mesma sequência.**
+
+| Lugar | Colunas |
+|---|---|
+| Índice | `conta_id, criado_em DESC, id DESC` |
+| Cursor | `(criado_em, id) < (...)` |
+| `ORDER BY` | `criado_em DESC, id DESC` |
+
+Ordem das colunas no índice: primeiro o **filtro** (`conta_id`), depois a **ordem** (`criado_em`), depois o **desempate** (`id`). Lista telefônica: cidade, depois sobrenome.
+
+**Desnormalização segura**
+- `criado_em` está em `lancamentos`, `conta_id` em `partidas`, e um índice não junta duas tabelas. Solução: **copiar** `criado_em` para `partidas`.
+- Desnormalizar costuma ser cheiro ruim (o original muda, a cópia diverge). Aqui é seguro porque **lançamento é imutável** (estorno = lançamento novo). Cópia gravada na mesma transação nunca diverge.
+
+**Migration V3 com backfill** (a ordem importa)
+```sql
+ALTER TABLE partidas ADD COLUMN criado_em TIMESTAMPTZ;                                         -- 1. aceita nulo
+UPDATE partidas p SET criado_em = l.criado_em FROM lancamentos l WHERE p.lancamento_id = l.id; -- 2. backfill
+ALTER TABLE partidas ALTER COLUMN criado_em SET NOT NULL;                                      -- 3a. obrigatória
+CREATE INDEX idx_partidas_conta_extrato ON partidas (conta_id, criado_em DESC, id DESC);       -- 3b. índice
+```
+- `ADD COLUMN ... NOT NULL` sem default em tabela com linhas **falha**.
+- `UPDATE ... FROM` atualiza lendo de outra tabela; o `WHERE` liga cada partida ao **seu** lançamento pela FK `lancamento_id`.
+- Depois da migration, a **entidade** precisa conhecer a coluna (`PartidaEntity.criadoEm`, preenchido com `lancamento.getCriadoEm()` no adapter). Sem isso: `null value in column "criado_em" violates not-null constraint` em todo INSERT (24 testes vermelhos, todos pela mesma causa).
+- Prova no Postman: a partida de 05/12, criada antes da V3, apareceu no extrato na posição certa graças ao backfill.
+
+**Truque do +1 (saber se tem próxima página)**
+- "Recebi 3 de 3" é ambíguo. Pede **tamanho + 1**: a extra é a **espiã**, só serve para saber se há continuação.
+- Veio mais que o tamanho → descarta a última; o cursor sai da **última que sobrou**. Senão → cursor `null`.
+- Erro clássico: cursor na espiã → ela some do extrato.
+- `temMais = partidas.size() > tamanho` (`3 > 3` é `false`; `>` é estritamente maior).
+- Cursor dentro do `if (temMais)`: com lista vazia, `get(size() - 1)` vira `get(-1)`.
+
+**Token opaco**
+- Cursor na URL como `Base64 URL-safe(criadoEm|id)`, sem padding.
+- **Não é segurança** (Base64 não é criptografia). É **contrato**: o formato interno não vira API pública, pode mudar sem quebrar clientes, e ninguém monta cursor à mão.
+- URL-safe troca `+` e `/` por `-` e `_`: um `+` cru na query string vira **espaço**.
+- Fica no **adapter web** (`CursorExtratoCodec`): é detalhe do transporte HTTP, como `toCommand`/`from`. O caso de uso só vê `CursorExtrato`.
+- `split("\\|")`: o `split` recebe regex, e na regex `|` é "ou".
+- Token inválido pode quebrar em vários pontos (Base64, data, UUID, falta de `|`): `catch` das três exceções → `CursorInvalidoException` → 400.
+
+**Camadas e testes**
+
+| Camada | Classe | Teste |
+|---|---|---|
+| Domínio | `ItemExtrato`, `CursorExtrato`, `PaginaExtrato` | (sem regra) |
+| Saída | `ExtratoContaRepository` / `ExtratoContaPersistenceAdapter` | integração: 3 páginas (7 partidas) + conta vazia |
+| Caso de uso | `ConsultarExtratoService` | nenhum: só delega |
+| Web | `CursorExtratoCodec` | unitário: ida e volta + 2 inválidos |
+| Web | `ContaController` + `ExtratoResponse` | `@WebMvcTest`: 1ª página com token, 400 tamanho, 400 cursor |
+
+- Teste de paginação **sem depender da ordem exata** (empate de horário + UUID aleatório = intermitente): conferir quantidades, cursores e **`Set` de ids igual ao gabarito** (pega repetido, faltando e intruso).
+- **Mutação que sobreviveu revelou lacuna:** sem o `+1` só na consulta com cursor, o teste de 2 páginas continuava verde (a página 2 era a última). Com **3 páginas**, a do meio precisa de cursor e o teste pega.
+- `@Min/@Max` no `@RequestParam` validam sozinhos no Spring 6.1+ (sem `@Validated`), mas o `detail` sai genérico ("Validation failure"): fica para a semana 5.
+- Arrange só com o que o teste precisa: nos testes de 400, sem `when` (o caso de uso nem é chamado); `verify(..., never())` prova isso.
+
+### Armadilhas em que caí
+
+- Achei que o `OFFSET` repetia "por causa do índice". É porque as **posições** mudam.
+- Esqueci na manhã seguinte quais eram as duas partes do cursor. Revisão no começo da aula pegou.
+- Disse "ordem crescente" no ADR: o extrato é decrescente. Esqueci, no ADR, o problema (repetição/lentidão) no Contexto.
+- Achei que só o id bastava no cursor.
+- Migration: achei que `ADD COLUMN NOT NULL` funcionaria com linhas existentes; liguei `l.id = p.id` (ids diferentes, nada casa, e o `SET NOT NULL` falharia); depois `p.conta_id`; escrevi `SET p.lancamento_id` no lugar de `SET NOT NULL`; confundi "decrescente" com a ordem das colunas do índice.
+- `ORDER BY id DESC` sozinho: ordenaria por UUID, embaralhando o extrato.
+- "Mais novo/antigo" invertido na condição do cursor; esperei a partida "mais nova" na última página.
+- Truque do +1: pedi 20 em vez de 21; confundi o cursor com a próxima página.
+- Ternários com a ordem errada (`temMais + 1 ...`); cursor fora do `if` (conta vazia → `get(-1)`); `proximoCursos`/`items`; adapter `public`; nome de interface com erro de digitação.
+- `from` do `ExtratoResponse` devolvendo `new PaginaExtrato(...)` e sem o segundo campo.
+- **Controller:** codifiquei o cursor que **chegou** em vez do da **página** → página 1 sem "carregar mais" e loop infinito na página 2. Compila e devolve 200; só o teste do `proximoCursor` pega.
+- `$.items` no lugar de `$.itens` no `jsonPath`.
+- Copiei `verify`/`porteiro` de outro teste para um teste sem mock.
+- Previ que a mutação na `DateTimeParseException` quebraria o 2º teste; quebrou o 3º (o 2º falha antes, no Base64).
+- Achei que token opaco servia para esconder dado sensível.
+- Achei que o Base64 era do caso de uso ("regra de negócio"): é do transporte HTTP.
+- Postman: cenário de erro com dois parâmetros (não isola o motivo); alterei a request do tamanho em vez de criar a do cursor.
+
+### Perguntas
+
+<details><summary>Por que o OFFSET repete ou pula itens quando entram lançamentos novos?</summary>
+
+Porque ele pula um número fixo de posições, e as posições mudam: um item novo no topo empurra todos uma posição para baixo, e o último item da página anterior reaparece na seguinte. Se um item sai, todos sobem e um some.
+</details>
+
+<details><summary>Quais campos formam o cursor do extrato e qual o papel de cada um?</summary>
+
+`criado_em` dá a ordem; `id` desempata quando dois itens têm o mesmo horário. UUID sozinho não tem ordem de tempo; a data sozinha pode empatar.
+</details>
+
+<details><summary>Por que a ordem das colunas no índice é (conta_id, criado_em, id)?</summary>
+
+Primeiro a coluna do filtro (só as partidas da conta), depois a da ordenação, depois o desempate. Com a data primeiro, as partidas de todas as contas ficariam misturadas e o índice não ajudaria a achar as de uma conta.
+</details>
+
+<details><summary>Quando desnormalizar é seguro?</summary>
+
+Quando o dado copiado não muda depois de gravado, como o `criado_em` de um lançamento imutável, gravado na mesma transação. O risco da desnormalização é a divergência quando o original muda.
+</details>
+
+<details><summary>Como adicionar uma coluna obrigatória numa tabela que já tem dados?</summary>
+
+Em três passos: adicionar aceitando nulo, preencher as linhas existentes (backfill) e só então tornar NOT NULL. Adicionar já como NOT NULL sem default falha.
+</details>
+
+<details><summary>Como a API sabe se existe próxima página sem contar o total?</summary>
+
+Pedindo tamanho + 1 ao banco. Se vier o item extra, há próxima página: ele é descartado e o cursor sai do último item que fica. Se não vier, o cursor é nulo.
+</details>
+
+<details><summary>Para que serve o token opaco, se Base64 não esconde nada?</summary>
+
+Para que o formato interno do cursor não vire parte do contrato público: dá para mudar os campos sem quebrar clientes, e o cliente não é convidado a montar cursores à mão. De quebra, o Base64 URL-safe evita problemas com `+` e `:` na URL.
+</details>
+
+<details><summary>Como testar paginação sem um teste intermitente?</summary>
+
+Conferindo o que vale para qualquer desempate: quantidade por página, cursor presente ou nulo e o conjunto de ids de todas as páginas igual ao gabarito. Nunca a posição exata de itens que podem empatar no horário.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
 </script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
