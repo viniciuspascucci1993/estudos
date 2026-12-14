@@ -1135,6 +1135,60 @@ Regra de bolso: **documento ou acordo entre você e a AWS → Artifact.** Config
 
 ---
 
+## Bloco misturado #7 — pêndulo + Tecnologia (15 questões)
+
+- **Data:** 14/12/2026 · **Nota:** 60% (9/15)
+- **Separando:** das 6 erradas, **4 foram de serviços vistos pela primeira vez** (Compute Savings Plans, Session Manager, VPC endpoint, Transit Gateway). Em **conteúdo já visto: 11/13 (85%)**.
+- Acertei: Multi-AZ (cair), réplica de leitura entre Regiões (lento), NACL (stateless), Audit Manager, SNS (fan-out), Aurora, Step Functions, EventBridge, Otimização de custos.
+- **Pêndulo de novo no par security group × NACL:** acertei a da NACL e marquei NACL também na do security group.
+- **Sobre o critério de prova:** um bloco com conteúdo novo mede aprendizado, não prontidão. O critério continua: **simulado definitivo (18/01) ≥ 80% + nenhum erro repetido do caderno**. "100% por 3 semanas" é um critério impossível, que só serve para adiar a prova.
+
+### Bloco #7 Q3 · [2 — Rede / firewall] — motivo: efeito pêndulo (3ª vez no par)
+
+> Liberar só a porta 443 para as instâncias da camada web, com o tráfego de resposta saindo automaticamente, sem regra de saída. Qual recurso?
+
+**Resposta:** Grupo de segurança _(marquei Network ACL)_
+
+**Heads-up:** a pista estava no enunciado: "**instâncias**" e "resposta **automática**, sem regra de saída". As duas apontam para o security group. Âncora para acabar com o pêndulo:
+- **Security group = porteiro do prédio (a instância).** Ele **lembra** quem entrou e deixa sair sem perguntar (**stateful**). Só sabe **permitir**.
+- **NACL = catraca da rua (a sub-rede).** Ela **não lembra** ninguém: quem entra e quem sai passam pela regra (**stateless**). Sabe **permitir e negar**.
+
+**Palavras-chave:** "instância", "resposta automática", "sem regra de saída", "stateful" → security group · "sub-rede", "negar/bloquear IP", "regra de saída explícita", "portas efêmeras", "stateless" → NACL
+
+---
+
+### Bloco #7 Q7 · [2 — Segurança] — motivo: par parecido (2ª vez GuardDuty × Inspector)
+
+> Varredura contínua que aponte bibliotecas com CVEs nas imagens do ECR e nas instâncias EC2. Qual serviço?
+
+**Resposta:** Amazon Inspector _(marcado: a confirmar)_
+
+**Heads-up:** **Inspector inspeciona o software**: procura **vulnerabilidades** (CVEs) que **podem** ser exploradas. **GuardDuty guarda a porta**: lê os **logs** para pegar uma **ameaça acontecendo agora**. Pergunta de controle: **é um defeito no software ou um ataque em andamento?**
+
+**Palavras-chave:** "CVE", "vulnerabilidade", "varredura", "ECR", "pacotes" → Inspector · "atividade maliciosa", "logs", "CloudTrail/VPC Flow Logs/DNS", "comportamento suspeito" → GuardDuty
+
+---
+
+### Bloco #7 — serviços novos (primeira vez)
+
+| Q | Cenário | Resposta | Palavra que decide |
+|---|---|---|---|
+| Q11 | 40 VPCs + on-premises num hub, sem conexões ponto a ponto | **AWS Transit Gateway** | "muitas VPCs", "hub-and-spoke", "central". VPC peering é 1-para-1 e não é transitivo |
+| Q12 | EC2 em sub-rede privada lendo do S3 sem internet nem NAT | **VPC endpoint (gateway)** | "sem passar pela internet", "privado", "S3/DynamoDB a partir da VPC" |
+| Q13 | Terminal das EC2 sem porta 22, sem bastion, sem chaves SSH, auditado | **Systems Manager Session Manager** | "sem SSH", "sem bastion", "sem abrir porta" |
+| Q14 | Desconto por compromisso valendo para EC2 (qualquer família/Região), Fargate e Lambda | **Compute Savings Plans** | "flexível", "muda de família/Região", "Fargate/Lambda". RI padrão fica preso a família e Região |
+
+**Compromissos de custo, lado a lado:**
+
+| Opção | Flexibilidade | Cobre |
+|---|---|---|
+| RI padrão | presa a família, Região (e SO) | só EC2 (e RDS etc., cada um com sua RI) |
+| RI conversível | troca de família, menor desconto | EC2 |
+| EC2 Instance Savings Plans | família fixa numa Região, tamanho livre | EC2 |
+| **Compute Savings Plans** | **qualquer família, Região, SO** | **EC2, Fargate e Lambda** |
+
+---
+
 <!-- Próximas: copie o bloco de uma questão acima e preencha -->
 </script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
