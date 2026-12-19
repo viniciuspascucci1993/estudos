@@ -8,6 +8,85 @@ Resumos dos estudos de fundamentos, com as armadilhas em que caí e perguntas de
 
 ---
 
+## Guia rápido: como escrever um teste (consulta)
+
+> Para abrir **antes** de escrever qualquer teste. Os exemplos são do ledger.
+
+### A receita, em 6 passos
+
+1. **Nome:** `deve + comportamento + condição` → `deveRecusarQuandoLancamentoJaFoiEstornado`. Se quebrar, o nome diz o que parou de funcionar.
+2. **AAA em comentários, em português, antes do código:**
+   ```java
+   // Arrange: um original salvo e já estornado uma vez
+   // Act: estornar de novo
+   // Assert: lança EstornoNaoPermitidoException
+   ```
+3. **Arrange:** monta **só** o que o teste precisa. Guarda em variáveis os valores que você vai conferir depois (`UUID caixa = UUID.randomUUID();`).
+4. **Act:** **uma** ação, e o resultado **sempre numa variável** (`var estorno = original.estornar();`). Resultado não guardado = nada para conferir.
+5. **Assert:** uma frase por conferência (técnica abaixo).
+6. **Mutação:** quebra o código de propósito. O teste **tem que** ficar vermelho. Depois desfaz e confirma o verde.
+
+### A técnica da frase (para cada assert)
+
+Escreve a frase **antes** do código: **sujeito + verbo + complemento**.
+
+> "**O estorno** aponta para **o id do original**."
+
+| Parte da frase | Vira | No exemplo |
+|---|---|---|
+| **sujeito** = o resultado do Act | **atual** (2º argumento) | `estorno.getEstornoDe()` |
+| **complemento** = o que eu já sei | **esperado** (1º argumento) | `original.getId()` |
+
+```java
+assertEquals(original.getId(), estorno.getEstornoDe());
+//           esperado          atual
+```
+
+### Checklist de cada assert (3 perguntas)
+
+1. **O atual vem da variável do Act?** Se não menciona o resultado do Act, provavelmente confere a coisa errada.
+2. **O esperado é algo que eu sei de antemão** (variável do Arrange ou valor literal, como `5000`)? Comparar com outro valor produzido pelo código pode deixar os dois iguais **e errados**.
+3. **Se eu quebrar o código, esta linha fica vermelha?** Se não, ela não protege nada.
+
+### Qual assert usar
+
+| Quero provar que... | Assert |
+|---|---|
+| é igual a | `assertEquals(esperado, atual)` |
+| é diferente de (ex.: id novo) | `assertNotEquals(naoEsperado, atual)` |
+| é verdadeiro / falso | `assertTrue(...)` / `assertFalse(...)` |
+| é nulo / não é nulo | `assertNull(...)` / `assertNotNull(...)` |
+| lança exceção | `assertThrows(X.class, () -> acao())` (Act e Assert juntos; a ação vai **dentro** da lambda) |
+| a causa de uma exceção é de um tipo | `assertInstanceOf(X.class, e.getCause())` |
+| um mock foi (ou não) chamado | `verify(mock, times(n)).metodo(...)` / `verify(mock, never())...` |
+
+### Fake, mock ou banco real?
+
+| Quero conferir... | Use | Exemplo no ledger |
+|---|---|---|
+| o **estado** (o que ficou guardado) | **fake** (implementação em memória da porta) | `LancamentoRepositoryEmMemoria` |
+| a **interação** (chamou? quantas vezes?) | **mock** (Mockito) | retentativa chamou o service 2 vezes |
+| SQL, constraint, FK, índice | **banco real** (Testcontainers) | `existeEstornoDe`, paginação do extrato |
+| contrato HTTP (status, JSON) | `@WebMvcTest` + `@MockitoBean` | `ContaControllerTest` |
+
+- Teste com banco: `@SpringBootTest` + `@Import(TestcontainersConfiguration.class)`; injeta a **porta**, não o adapter; dados únicos por teste (`UUID.randomUUID()`); salva o "pai" antes do "filho" (FK).
+- Teste de controller: `@WebMvcTest(MeuController.class)`, com a classe certa; o nome do campo do record vira a chave do JSON (`$.itens`, não `$.items`).
+- Service que só delega não precisa de teste próprio. Service com lógica (decisões, regras) precisa.
+
+### Erros que eu já cometi (e o padrão deles)
+
+- **Conferir o objeto errado:** `original.getValorEmCentavos()` em vez de `invertida...`; `original.isEstorno()` em vez de `estorno...`.
+- **Conferir o campo errado:** `estorno.getId()` em vez de `estorno.getEstornoDe()`.
+- **Jogar fora o resultado do Act:** `original.estornar();` sem variável.
+- **Ordem invertida no `assertEquals`:** a mensagem de falha engana ("expected X but was Y" ao contrário).
+- **`toString()` de objeto numa mensagem ou comparação:** sai `Lancamento@5e9f...`; use o getter.
+- **Teste intermitente:** depender de qual thread ou item "vence" (`resultados.get(0)`); conferir quantidades e conjuntos, não posições que podem mudar.
+- **Copiar teste de outro lugar sem adaptar:** `verify`/mock num teste sem mock; `@WebMvcTest` com o controller errado.
+
+**O padrão de quase todos: perder de vista quem é o resultado do Act.** A técnica da frase existe para isso.
+
+---
+
 ## 1. Contabilidade de dupla entrada
 
 **Estudado em:** 23/10/2026 · **Fonte:** Modern Treasury, *Accounting for Developers* (Parts I e II)
