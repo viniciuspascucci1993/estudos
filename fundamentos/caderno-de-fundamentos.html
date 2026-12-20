@@ -2329,6 +2329,124 @@ Usar timeout curto e tentar de novo em outro pod (o GET é idempotente), com cir
 
 ---
 
+## 24. Estorno de lançamento (ledger, semana 5)
+
+**Praticado em:** 19/12/2026 (manhã, noite e madrugada, com uma queda de energia no meio) · **No projeto:** ledger-service, branch `feat/estorno`, PR #12 · **Liga com:** partidas dobradas (1), saldo (18), extrato e migrations (21), JOINs e FK (22)
+
+### Resumo
+
+**Estorno = lançamento novo com as partidas invertidas.** Mesma conta, mesmo valor, **tipo invertido**. O original nunca é alterado nem apagado.
+
+| | Original (L1) | Estorno (L2) |
+|---|---|---|
+| caixa | DÉBITO 5000 | **CRÉDITO** 5000 |
+| receita | CRÉDITO 5000 | **DÉBITO** 5000 |
+
+- Saldo do caixa: 5000 − 5000 = **0**. O extrato mostra as **2 linhas** (auditoria).
+- **Saldo e extrato não mudam uma linha:** o estorno é um lançamento com partidas como qualquer outro.
+- Tabela de estornos separada seria pior: o saldo soma só as partidas e **não enxergaria** o estorno.
+
+**A ligação: coluna `estorno_de` no próprio lançamento (V4)**
+```sql
+ALTER TABLE lancamentos ADD COLUMN estorno_de UUID NULL UNIQUE REFERENCES lancamentos (id);
+```
+- **FK autorreferente:** um lançamento apontando para outro. A FK fica no **filho** (o estorno) e aponta para o **pai** (o original).
+- Lançamento normal: `estorno_de` nulo **para sempre** (inclusive o original depois de estornado: ele é imutável). Quem guarda a ligação é o estorno, que já nasce com `estorno_de = L1`.
+- `UNIQUE`: só uma linha pode apontar para o L1 (o Postgres aceita vários `NULL` numa coluna `UNIQUE`). De brinde, cria um índice.
+- Ordem na sintaxe: **nome → tipo → nulo → único → referência**.
+- **Coluna nova que aceita nulo não quebra o código antigo** (o `INSERT` sem a coluna grava `NULL`): migration compatível, rollback da aplicação seguro (o "expand" do expand/contract). Na V3, a coluna era `NOT NULL`, e por isso quebrou 24 testes.
+
+**As duas regras e onde cada uma mora**
+
+| Regra | Pergunta | Quem verifica | Como |
+|---|---|---|---|
+| estorno não pode ser estornado | "o alvo **é** um estorno?" | **domínio** (`estornar()`) | `isEstorno()` = o próprio `estornoDe` não é nulo |
+| só um estorno por lançamento | "o alvo **já tem** um estorno?" | **caso de uso** + **`UNIQUE`** | `existeEstornoDe(id)`: outra linha aponta para ele |
+
+- Violação → **422**. Duas camadas na regra do duplicado: o caso de uso dá a mensagem clara; o `UNIQUE` segura duas requisições simultâneas.
+- **Idempotency-Key × regra de negócio:** a chave protege contra **reenvio** da mesma requisição; a regra protege contra requisições **diferentes** (dois atendentes clicando). Uma não substitui a outra.
+- Estorno duplicado sem a regra: saldo do caixa vai para **−5000**.
+
+**SQL e Spring Data para "existe?"**
+- `SELECT EXISTS (SELECT 1 FROM lancamentos WHERE estorno_de = :id)`: para na primeira linha, não traz dado.
+- Spring Data: verbo + `By` + campo. `find` → entidades; `count` → quantidade; **`exists` → `boolean`** (`existsByEstornoDe`).
+- No fake: `lancamentos.values().stream().anyMatch(l -> lancamentoId.equals(l.getEstornoDe()))`. O `equals` chamado no lado que nunca é nulo evita `NullPointerException`.
+
+**Código**
+```java
+// Partida
+public Partida inverter() {
+    return tipoPartida == TipoPartida.DEBITO
+            ? Partida.credito(contaId, valorEmCentavos)   // id novo pela fábrica
+            : Partida.debito(contaId, valorEmCentavos);
+}
+// Lancamento
+public Lancamento estornar() {
+    if (isEstorno()) throw new EstornoNaoPermitidoException("Um estorno não pode ser estornado: " + id);
+    List<Partida> invertidas = partidas.stream().map(Partida::inverter).toList();
+    return new Lancamento(UUID.randomUUID(), Instant.now().truncatedTo(ChronoUnit.MICROS), invertidas, this.id);
+}
+// EstornarLancamentoService (@Transactional)
+Lancamento original = repo.buscarPorId(id).orElseThrow(() -> new LancamentoNaoEncontradoException(id)); // 404
+if (repo.existeEstornoDe(original.getId())) throw new EstornoNaoPermitidoException(...);           // 422
+Lancamento estorno = original.estornar();                                                           // 422 se for estorno
+repo.salvar(estorno);
+return estorno;
+```
+- `reconstruir` precisa receber o `estornoDe` lido do banco: com `null` fixo, um estorno relido pareceria normal e poderia ser estornado.
+- Endpoint: `POST /v1/lancamentos/{lancamentoId}/estorno`, sem corpo, com `Idempotency-Key`, 201.
+- **`Location`:** `fromCurrentContextPath().path("/v1/lancamentos/{id}").buildAndExpand(estorno.getId())`. O `fromCurrentRequest()` (copiado do `POST` de criar) daria `/v1/lancamentos/L1/estorno/...`: ele parte da URL **atual**, e o estorno não mora embaixo de `/estorno`.
+- Resposta inclui `estornoDe` (descoberto no Postman: sem ele, o cliente não sabia o que foi estornado).
+
+**Testes**
+- Domínio: `inverter()` (tipo, conta, valor, id novo) e `estornar()` (aponta para o original, é estorno, id novo, partidas invertidas; estorno de estorno lança). Mutações: `* 2` no valor e `if` comentado.
+- Persistência: salvar original **antes** do estorno (FK); `existeEstornoDe` com Assert → Act → Assert (o `false` antes prova que foi o estorno que mudou a resposta).
+- Caso de uso (com fake): sucesso, 404 e duplicado. Mutação: `existeEstornoDe` → `isEstorno()` derruba o teste do duplicado.
+- Controller: 201 (requisição com o id do **original**, resposta com o id do **estorno**), 404, 422 e 400 + `verify(estornar, never())`.
+- Postman: saldo da conta `3333...` de +7000 para **0**; scripts que gravam variável só em quem **cria** (e só com `if (code === 201)`).
+
+**Técnica da frase (nasceu hoje, está no Guia rápido no topo):** "**o estorno** aponta para **o id do original**" → sujeito vira o atual, complemento vira o esperado.
+
+### Armadilhas em que caí
+
+- Quis guardar o estorno numa tabela separada (o saldo não enxergaria).
+- Na tabela do estorno, repeti o L1 em vez de inverter (saldo 10000); depois, falei em "valores invertidos" (invertem os **tipos**).
+- Achei que dois estornos zeravam o saldo (vão para −5000) e que a Idempotency-Key bastava.
+- Confundi "é estorno" com "já tem estorno" — no ADR e no service (`isEstorno()` no lugar de `existeEstornoDe`).
+- `UNNIQUE` e a ordem da coluna na migration; previ que a V4 quebraria os testes como a V3.
+- `reconstruir` com `null` fixo; `return new Lancamento(id, criadoEm, partidas, estornoDe)` (cópia do original); resultado do `estornar()` descartado; mensagem com `+ original` (`toString`).
+- Testes: assert no objeto errado (`original` em vez de `invertida`/`estorno`), no campo errado (`getId` × `getEstornoDe`), `.getId()` num `UUID`, `size()` esquecido, sujeitos trocados.
+- **Linha copiada sem reler** (o tropeço do dia): `Location` do `POST`, `thenThrow` e `containsString("chave-teste")` do teste da idempotência, `verify(criarLancamento...)`, `CORPO_VALIDO` num endpoint sem corpo, script do Postman que apagou o `estornoId`.
+
+### Perguntas
+
+<details><summary>Como desfazer um lançamento num ledger imutável?</summary>
+
+Criando um estorno: um lançamento novo com as mesmas contas e valores e os tipos invertidos. Ele anula o efeito no saldo, mantém o original para auditoria e não exige mudar nenhuma consulta.
+</details>
+
+<details><summary>Qual a diferença entre "é um estorno" e "já tem um estorno"?</summary>
+
+"É estorno" olha o próprio lançamento (o estorno_de dele não é nulo) e fica no domínio. "Já tem estorno" depende de outra linha apontar para ele, então exige consultar o banco (caso de uso) e é garantida pelo UNIQUE.
+</details>
+
+<details><summary>Por que a Idempotency-Key não impede o estorno duplicado?</summary>
+
+Porque ela só reconhece a mesma requisição reenviada com a mesma chave. Duas requisições diferentes, com chaves diferentes, passariam. Quem impede é a regra de negócio "um estorno por lançamento", no caso de uso e no UNIQUE.
+</details>
+
+<details><summary>Por que a migration V4 não quebrou os testes, e a V3 sim?</summary>
+
+A coluna da V4 aceita nulo: o INSERT do código antigo, sem a coluna, grava NULL e passa. A da V3 era NOT NULL, então o banco recusava o NULL. Coluna nova que aceita nulo é compatível com a versão anterior da aplicação.
+</details>
+
+<details><summary>Por que o Location do estorno não pode usar fromCurrentRequest()?</summary>
+
+Porque ele parte da URL atual (/v1/lancamentos/L1/estorno) e acrescenta o caminho; o recurso criado mora em /v1/lancamentos/{idDoEstorno}. É preciso partir da raiz (fromCurrentContextPath) e expandir o id do estorno.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
 </script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
