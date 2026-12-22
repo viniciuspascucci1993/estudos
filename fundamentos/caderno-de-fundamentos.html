@@ -2447,6 +2447,138 @@ Porque ele parte da URL atual (/v1/lancamentos/L1/estorno) e acrescenta o caminh
 
 ---
 
+## 25. SQL, tema 2: escrita e DDL, rodando no banco do ledger
+
+**Praticado em:** 22/12/2026 · **Formato:** mini-série de SQL (2 de 4), pela primeira vez executando no `psql` do ledger · **Liga com:** JOINs (22), migrations V3/V4 (21, 24), job de limpeza (semana 5)
+
+### Resumo
+
+**Conectar no banco do ledger**
+- O Postgres do ledger sobe pelo `compose.yaml` da raiz: contêiner `ledger-postgres`, usuário e banco `ledger`, porta 5439. Se não aparecer no `docker ps`: `docker compose up -d` na pasta do projeto.
+- `docker exec -it ledger-postgres psql -U ledger -d ledger` → prompt `ledger=#`. Sair: `\q`.
+- O volume (`ledger-data`) guarda os dados mesmo com o contêiner parado.
+- Prompt **`ledger=*#`** (com asterisco) = transação aberta, ainda sem `COMMIT` nem `ROLLBACK`.
+
+**A rede de segurança: `BEGIN` / `ROLLBACK`**
+```sql
+BEGIN;
+DELETE FROM idempotency_keys;            -- DELETE 5
+SELECT COUNT(*) FROM idempotency_keys;   -- 0 (dentro da transação)
+ROLLBACK;
+SELECT COUNT(*) FROM idempotency_keys;   -- 5 de novo
+```
+- Dentro da transação você vê o efeito; os outros (a aplicação) continuam vendo os dados antigos até o `COMMIT` (isolamento, o "I" do ACID).
+- `DELETE` / `UPDATE` **sem `WHERE`** afeta **todas** as linhas.
+- O `psql` mostra as linhas afetadas (`DELETE 5`, `UPDATE 14`): é a conferência de que o `WHERE` pegou o que devia.
+- Se um comando falha dentro da transação, ela trava (`current transaction is aborted`) até o `ROLLBACK`.
+- No Postgres, até `ALTER TABLE` volta com `ROLLBACK` (no MySQL, não). Dá para **ensaiar uma migration** inteira no console antes de criar o arquivo.
+
+**Regra de ouro para alterar dados**
+1. `SELECT` com o mesmo `WHERE` → ver o que vai ser afetado;
+2. `BEGIN`;
+3. o comando → conferir o número de linhas afetadas;
+4. `COMMIT` se bater, `ROLLBACK` se não.
+
+**Anti-join com dados reais: encontrou uma lacuna do ledger**
+```sql
+SELECT l.id, l.criado_em, l.estorno_de
+FROM lancamentos l
+LEFT JOIN idempotency_keys k ON k.lancamento_id = l.id
+WHERE k.chave IS NULL;
+```
+- 7 lançamentos, 5 chaves → voltaram **2**, os dois com `estorno_de` preenchido: os **estornos**.
+- **Lacuna:** o estorno **exige** a `Idempotency-Key`, mas **não a guarda**. Reenvio com a mesma chave (resposta perdida por timeout) recebe **422** "já foi estornado" em vez do replay do 201. Vai para a semana 5.
+- O resultado mostra sempre a tabela da **esquerda**; a da direita só confere se há par.
+
+**Condição sobre a tabela da direita vai no `ON`**
+```sql
+-- contas que nunca tiveram partida de CRÉDITO
+SELECT c.id
+FROM contas c
+LEFT JOIN partidas p ON p.conta_id = c.id AND p.tipo = 'CREDITO'
+WHERE p.id IS NULL;
+```
+- Com o `p.tipo = 'CREDITO'` no `WHERE`, a consulta exige "é crédito" **e** "não existe partida" ao mesmo tempo → sempre vazia. No `WHERE`, a condição da direita transforma o LEFT JOIN num JOIN comum.
+
+**O `DELETE` do job de limpeza (semana 5)**
+```sql
+SELECT chave, criado_em FROM idempotency_keys
+WHERE criado_em < now() - interval '24 hours';     -- conferência: 5
+
+BEGIN;
+DELETE FROM idempotency_keys
+WHERE criado_em < now() - interval '24 hours';     -- DELETE 5
+ROLLBACK;
+```
+- Datas comparam como números: **mais antiga = menor**. "Antes de 24 h atrás" → `<`.
+- `now() - interval '24 hours'` = o momento de 24 horas atrás.
+
+**`UPDATE`: o formato**
+
+| Lugar | O que vai |
+|---|---|
+| depois do `UPDATE` | a **tabela** |
+| depois do `SET` | `coluna = novo valor` |
+| `WHERE` | quais linhas (sem ele: todas) |
+
+```sql
+UPDATE partidas SET descricao = 'DESC TEST';
+```
+
+**Migration segura, vista na prática**
+```sql
+BEGIN;
+ALTER TABLE partidas ADD COLUMN descricao TEXT NOT NULL;
+-- ERROR: column "descricao" of relation "partidas" contains null values
+ROLLBACK;
+
+BEGIN;
+ALTER TABLE partidas ADD COLUMN descricao TEXT NULL;          -- 1. aceita nulo
+UPDATE partidas SET descricao = 'DESC TEST';                  -- 2. backfill (UPDATE 14)
+ALTER TABLE partidas ALTER COLUMN descricao SET NOT NULL;     -- 3. obrigatória
+SELECT COUNT(*) FROM partidas WHERE descricao IS NULL;        -- 0
+ROLLBACK;
+-- depois: SELECT descricao ... → column "descricao" does not exist
+```
+
+### Armadilhas em que caí
+
+- Respondi o aquecimento sem a palavra que decide e deixei o tema do dia anterior puxar a resposta (hoje acertei os dois: On-Ramp e NACL).
+- No anti-join das contas sem crédito, pus `p.id` no lugar de `p.tipo = 'CREDITO'`.
+- Achei que o anti-join devolvia "as chaves sem par": devolve os **lançamentos** (a esquerda).
+- Esqueci a previsão do `COUNT` **dentro** da transação (é 0).
+- Achei que o `???` da data precisava de uma sintaxe especial: é só `<`.
+- `UPDATE descricao SET = ...`: pus a coluna no lugar da tabela e deixei o `SET` sem coluna.
+
+### Perguntas
+
+<details><summary>Para que serve o BEGIN/ROLLBACK num console de banco?</summary>
+
+Para ver o efeito de um comando que altera dados sem gravá-lo. O ROLLBACK desfaz tudo; só o COMMIT torna a mudança permanente e visível para as outras conexões. No Postgres, isso vale até para ALTER TABLE.
+</details>
+
+<details><summary>Qual é a sequência segura para rodar um DELETE ou UPDATE em produção?</summary>
+
+SELECT com o mesmo WHERE para ver o que será afetado; BEGIN; o comando, conferindo o número de linhas afetadas; COMMIT se bater, ROLLBACK se não bater.
+</details>
+
+<details><summary>Num LEFT JOIN, por que a condição sobre a tabela da direita vai no ON e não no WHERE?</summary>
+
+Porque o WHERE roda depois do JOIN: nas linhas sem par, as colunas da direita são NULL, e a condição as descarta. Isso transforma o LEFT JOIN num JOIN comum, e um anti-join volta sempre vazio.
+</details>
+
+<details><summary>Como escrever "registros com mais de 24 horas" em SQL no Postgres?</summary>
+
+WHERE criado_em < now() - interval '24 hours'. Datas mais antigas são menores, então "antes de 24 horas atrás" usa o menor que.
+</details>
+
+<details><summary>Por que ALTER TABLE ... ADD COLUMN ... NOT NULL falha numa tabela com dados?</summary>
+
+Porque a coluna nova nasce NULL em todas as linhas existentes, e o NOT NULL proíbe NULL. O caminho seguro é adicionar aceitando nulo, preencher (backfill) e só então aplicar o NOT NULL.
+</details>
+
+---
+
 <!-- Próximo tema: copie a estrutura de uma seção (Resumo / Armadilhas em que caí / Perguntas) -->
 </script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
