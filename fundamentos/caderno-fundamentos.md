@@ -85,6 +85,22 @@ assertEquals(original.getId(), estorno.getEstornoDe());
 
 **O padrão de quase todos: perder de vista quem é o resultado do Act.** A técnica da frase existe para isso.
 
+### Checklist antes de rodar qualquer teste (4 perguntas)
+
+1. **Guardei o retorno do Act numa variável?** (só pode descartar o que serve de preparação, como o primeiro estorno do teste de conflito)
+2. **O sujeito do assert vem do Act?** (a contagem vem do `repository`, não do `replay`)
+3. **Os argumentos do `when(...)` batem com o que a requisição envia?** (`"chave-1"` no mock e `"chave-teste"` no header = mock devolve `null`)
+4. **Corrigi todas as cópias?** (Ctrl+F no nome do método: a chave entrou numa chamada e faltou na outra)
+
+### Mais tropeços (25 e 26/12)
+
+- **Mock devolvendo `null` do nada:** os argumentos do `when(...)` não batem com a chamada real. Primeira suspeita sempre.
+- **`any()` em parâmetro primitivo** (`int`): `NullPointerException` no desempacotamento. Use `anyInt()`, `anyLong()`, `anyBoolean()`.
+- **`contentType` da requisição × da resposta:** `post(...).contentType(APPLICATION_JSON)` é o que **envio**; `andExpect(content().contentType(APPLICATION_PROBLEM_JSON))` é o que **volta**. Trocar o da requisição dá 415.
+- **Nome da variável diferente entre Act e Assert** (`replay` × `segundo`): não compila.
+- **Mesma chave nas duas chamadas** quando o teste quer o 422: agora isso é replay. Para testar "já foi estornado", chaves **diferentes**.
+- **Arrange incompleto que passa pelo motivo errado:** o `outro` lançamento sem `salvar` (o teste passaria por acaso, por causa da ordem dos `if`).
+
 ---
 
 ## 1. Contabilidade de dupla entrada
@@ -2413,6 +2429,208 @@ WHERE criado_em < now() - interval '24 hours'. Datas mais antigas são menores, 
 <details><summary>Por que ALTER TABLE ... ADD COLUMN ... NOT NULL falha numa tabela com dados?</summary>
 
 Porque a coluna nova nasce NULL em todas as linhas existentes, e o NOT NULL proíbe NULL. O caminho seguro é adicionar aceitando nulo, preencher (backfill) e só então aplicar o NOT NULL.
+</details>
+
+---
+
+## 26. Estorno idempotente, erros padronizados e job agendado (ledger, semana 5)
+
+**Praticado em:** 25/12/2026 (Natal, à tarde) · **No projeto:** ledger-service, branch `feat/estorno-idempotente` · **Liga com:** idempotência (5), Idempotency-Key no ledger (16), concorrência (19), estorno (24), SQL de escrita e o `DELETE` do job (25)
+
+### Resumo
+
+**A lacuna que o SQL de terça achou:** o estorno exigia a `Idempotency-Key`, mas não guardava. Reenvio → **422** em vez do replay.
+
+**O desenho**
+- **Mesma tabela de chaves** do criar. Tabela separada duplicaria entidade, repositório e job, e deixaria passar a mesma chave em dois endpoints. Mesma chave em operações diferentes = bug do cliente → **conflito**.
+- Sem corpo, o "o que foi pedido" está na **URL**: hash de `"ESTORNO:" + lancamentoId`. O prefixo garante que nunca colide com o hash de um corpo do criar.
+- **A ordem decide o bug:** a chave é verificada **antes de tudo**. Se viesse depois do `existeEstornoDe`, o replay daria 422 de novo.
+
+```
+0. chave existe?  hash igual → replay (devolve o estorno guardado)
+                  hash diferente → conflito (422, "já foi usada em outra requisição")
+1. buscar original          → 404
+2. existeEstornoDe          → 422 (segundo estorno com OUTRA chave)
+3. estornar, salvar estorno, salvar chave (com o id do ESTORNO), devolver
+```
+
+**Refatoração antes da feature:** o SHA-256 saiu do `CriarLancamentoService` para `HashRequisicao.sha256Hex(conteudo)` (classe `final`, construtor `private`). O service fica só com "o que entra no hash". Testes antigos verdes = refatoração segura → commit separado.
+
+**Retentativa no estorno** (`EstornarLancamentoComRetentativa`, igual à do criar)
+- Duas requisições com a mesma chave ao mesmo tempo: as duas não acham a chave, a segunda toma `DataIntegrityViolationException` ao salvá-la, **rollback**, segunda tentativa acha a chave → replay.
+- Bônus: com chaves diferentes, quem estoura é o `UNIQUE` do `estorno_de` → na retentativa, `existeEstornoDe` dá true → 422.
+- O service **deixa de implementar a interface** (senão: dois beans do mesmo tipo); o invólucro implementa.
+- O invólucro **não** tem `@Transactional`: cada chamada ao service abre uma transação nova e limpa. Dentro da mesma, a segunda tentativa nasceria numa transação já marcada como falha.
+- O comentário no `catch` explica o **porquê** da linha repetida.
+
+**Erros padronizados** (`ApiExceptionHandler extends ResponseEntityExceptionHandler`)
+- A classe-mãe já trata essas exceções; um `@ExceptionHandler` novo para elas dá "Ambiguous @ExceptionHandler" e o Spring não sobe. O certo é **sobrescrever** (`@Override`) e terminar com `handleExceptionInternal(...)`.
+
+| Situação | Método sobrescrito | `detail` |
+|---|---|---|
+| UUID inválido na URL | `handleTypeMismatch` | "O parâmetro 'id' deve ser um UUID válido" |
+| `tamanho=500` | `handleHandlerMethodValidationException` | "tamanho: deve ser menor que ou igual à 100" |
+| JSON malformado | `handleHttpMessageNotReadable` | mensagem fixa (não vazar texto interno do Jackson) |
+
+- **Teste com mensagem de validação:** o texto do Hibernate Validator muda com o idioma (no teste saiu "must be less than or equal to 100"). Conferir o **nome do parâmetro** (`"tamanho"`), que não muda.
+- `title` = tipo do erro (fixo); `detail` = esta ocorrência (varia).
+- **ProblemDetail × `StandardError`:** é a RFC 9457 (formato padrão da web, content type `application/problem+json`), integrado ao Spring; extensível com `setProperty("timestamp", ...)`.
+
+**Job de limpeza das chaves com mais de 24 h** (três peças, hexagonal)
+1. **Porta:** `int removerChavesCriadasAntesDe(Instant limite)` (retorno = linhas afetadas). JPA: `@Modifying @Query("DELETE FROM ChaveIdempotenciaEntity c WHERE c.criadoEm < :limite")` (JPQL usa nomes de classe e atributo). Fake: `removeIf` nos `values()` + tamanho antes − depois.
+2. **Serviço** `LimparChavesExpiradasService` com **`Clock` injetado**: `Instant.now(clock).minus(Duration.ofHours(24))`. No teste, `Clock.fixed(...)`: chave de 25 h some, de 1 h fica.
+3. **Agendador** em `adapters/in/scheduler` (entrada do sistema disparada pelo relógio): `@Scheduled(cron = "0 0 3 * * *", zone = "America/Sao_Paulo")` + `@EnableScheduling` na classe principal (sem ele, o `@Scheduled` é ignorado em silêncio).
+
+- Cron do Spring: 6 campos (segundo, minuto, hora, dia, mês, dia da semana), relógio de 24 h. Sem `zone`, usa o fuso do servidor (UTC no Railway → 3 h vira meia-noite em SP).
+- Várias réplicas = o job roda em todas. Este é idempotente (apagar duas vezes dá no mesmo); job que não pode rodar em dobro precisa de trava distribuída (**ShedLock**).
+
+**O bug que só o banco real mostrou:** teste unitário verde (fake), mas o job real deu `TransactionRequiredException: No active transaction for update or delete query`. Faltava `@Transactional` no `limpar()`. Prova manual: cron temporário a cada 30 s → log "5 removidas" → cron de volta.
+
+**`@Transactional` em uma frase:** o proxy do Spring abre a transação antes do método, faz `COMMIT` no fim ou `ROLLBACK` numa `RuntimeException`. Tudo ou nada (estorno + chave). Só intercepta chamadas **de fora** da classe.
+
+### Armadilhas em que caí
+
+- Drill: escolhi bem o tipo de assert, mas escrevi `assertTrue` para contagem (falha sem dizer quantos tinha) e inverti esperado/atual.
+- `replay.getLancamento().size` como sujeito da contagem (é do `repository`); `size` sem parênteses; `assertThat(x == 2)`.
+- Achei que precisava de tabela de chaves separada para o estorno.
+- Não respondi de primeira se a chave vinha antes ou depois do `existeEstornoDe`.
+- Act com o retorno descartado (de novo), `segundo` × `replay`, a chave esquecida numa das chamadas, linha nova fora do `assertThrows` em vez de corrigir a de dentro, `outro` sem `salvar`.
+- O `return` do replay foi parar fora do `if` e apagou a linha do `original`.
+- Mesma chave no teste do 422 (virou replay); mock com `"chave-1"` e requisição com `"chave-teste"` (NPE no controller).
+- `containsString("500")` no detail (a mensagem fala do limite, 100); `any()` no `int` do `verify`; `contentType` da **requisição** trocado para `problem+json`.
+- Disse 409 para o conflito de chave: o ledger usa 422 (decisão do projeto, consistente com o criar).
+- Apaguei sem querer o comentário do `CriarLancamentoComRetentativa` (restaurei com `git restore`).
+
+### Perguntas
+
+<details><summary>Como fazer o hash de idempotência de um endpoint sem corpo?</summary>
+
+Com o que identifica o pedido, que nesse caso está na URL: o id do recurso. No ledger, sha256("ESTORNO:" + lancamentoId). O prefixo da operação evita colisão com hashes de outros endpoints que usam a mesma tabela de chaves.
+</details>
+
+<details><summary>Por que a verificação da chave vem antes da regra "já foi estornado"?</summary>
+
+Porque num replay o estorno já existe: se a regra viesse primeiro, devolveria 422 em vez do estorno guardado. A chave decide primeiro se é repetição; a regra de negócio só vale para pedidos novos.
+</details>
+
+<details><summary>Por que o invólucro de retentativa é uma classe separada e sem @Transactional?</summary>
+
+Porque cada tentativa precisa de uma transação nova: depois de um DataIntegrityViolation, a transação fica marcada para rollback. Chamando o service (que tem @Transactional) de outra classe, cada chamada passa pelo proxy e abre uma transação limpa. Uma chamada interna na mesma classe não passaria pelo proxy.
+</details>
+
+<details><summary>Como testar código que depende da hora atual?</summary>
+
+Injetando um Clock (bean Clock.systemUTC() em produção) e usando Instant.now(clock). No teste, Clock.fixed(instante, ZoneOffset.UTC) para o relógio: o resultado fica determinístico.
+</details>
+
+<details><summary>Por que o teste unitário do job passou e o job real falhou?</summary>
+
+O teste usava o fake, que não tem banco nem transação. No banco real, um DELETE via @Modifying exige transação ativa, e o serviço estava sem @Transactional. Só um teste com banco real (ou a execução) revela esse tipo de erro.
+</details>
+
+<details><summary>Num ResponseEntityExceptionHandler, como customizar o erro de JSON malformado?</summary>
+
+Sobrescrevendo handleHttpMessageNotReadable (não criando um @ExceptionHandler novo, que daria ambiguidade), montando um ProblemDetail e devolvendo handleExceptionInternal(ex, problem, headers, status, request).
+</details>
+
+---
+
+## 27. Swagger, CVEs e pipeline de segurança no GitHub (ledger, fechamento)
+
+**Praticado em:** 26/12/2026 · **No projeto:** ledger-service, branches `docs/swagger-e-readme` e `ci/security` · **Liga com:** design de API (12), estratégia de testes (14), tema 26
+
+### Resumo
+
+**Swagger com springdoc**
+- Versão casa com o Boot: **Boot 4 → springdoc 3.x** (3.1 para o Boot 4.1); a 2.x é do Boot 3 e quebra. Telas: `/swagger-ui.html` e `/v3/api-docs` (o JSON que gera tudo).
+- `OpenApiConfig`: `@Bean OpenAPI` com `Info` (de `io.swagger.v3.oas.models`, não de `annotations`). Text block com `\` no fim da linha para não guardar a quebra.
+- `@Tag` no controller (grupo), `@Operation(summary, description)` no método, `@ApiResponse` por código, `@Parameter` no parâmetro (vai na **assinatura**, empilhado com `@RequestParam`/`@RequestHeader`).
+- Um `@ApiResponse` **por código**: dois com 422 → só um aparece. Os dois motivos vão na mesma descrição.
+- **Cada teste do controller = um `@ApiResponse`.** Teste sem resposta documentada (ou o contrário) = buraco.
+- Documentação fala do que o cliente **vê** (ordem, `proximoCursor` nulo = fim), não de variável interna (`tamanho + 1`, `temMais`): isso fica no ADR.
+- `@Min`/`@Max`/`defaultValue` são lidos sozinhos (minimum, maximum, default).
+- Problema achado no `/v3/api-docs`: todo 4xx documentado com o schema do **sucesso**. Correção de uma vez com um `OpenApiCustomizer` que troca o conteúdo de toda resposta 4xx por `application/problem+json` + schema do `ProblemDetail`.
+
+**CVEs: o raciocínio**
+1. **De onde vem?** `./mvnw dependency:tree "-Dincludes=..."` (aspas no PowerShell, senão ele quebra no ponto). Jackson 2 vinha do springdoc → swagger-core.
+2. **O risco é real aqui?** O Tomcat (GHSA-hjgg-fgrg-v37h) era no `RedirectValve`, que o ledger nem usa → risco ~0. Corrigir mesmo assim porque é barato; se fosse caro, documentar "não aplicável".
+3. **Lib gerenciada pelo framework → atualizar o framework primeiro** (Boot 4.1.1 → 4.1.3 resolveu os dois Jacksons). Forçar versão lib por lib cria combinações não testadas.
+4. O que sobrar: property de versão do Boot (`<tomcat.version>11.0.30</tomcat.version>`) **com comentário dizendo quando remover**. Override esquecido segura o projeto numa versão velha.
+
+**Automação do repositório**
+- `dependabot.yml`: Maven + GitHub Actions, semanal, Spring agrupado. Na primeira execução abriu 6 PRs (faxina atrasada), todos com CI verde.
+- `ci.yml`: `./mvnw -B verify` em PR e push na main, Java 21 com `cache: maven`. Pegadinha do Windows: `git update-index --chmod=+x mvnw` (senão "Permission denied" no runner Linux).
+- **Settings → Advanced Security:** Dependency graph (obrigatório para o Dependency Review), Dependabot alerts e security updates, CodeQL (Default setup: analisa o Java **e os workflows**), Secret Protection/Push protection. AI Scan desligado (consome créditos).
+- `security.yml` (PR, push na main, toda segunda e manual):
+
+| Job | Ferramenta | O que olha |
+|---|---|---|
+| segredos | Gitleaks **v3** (`fetch-depth: 0`) | segredos no histórico inteiro (apagado continua no histórico) |
+| dependências | Trivy (fs, HIGH/CRITICAL, `ignore-unfixed`) | CVEs nas libs |
+| revisão de dependências | Dependency Review (só PR) | dependência vulnerável **nova** |
+| (Settings) | CodeQL | o meu código (SAST) |
+
+- **Supply chain:** em mar/2026 as tags da `trivy-action` foram reescritas para malware. Tag pode ser movida; **SHA não**. Action de terceiros fixada por SHA com comentário da versão (`@ed142fd...  # v0.36.0`). O Dependabot atualiza SHA também.
+- Gitleaks v2 parou de funcionar com a remoção do Node 20 dos runners (set/2026). Tutoriais antigos ainda mostram a v2.
+- `schedule` semanal: projeto parado não recebe push; só um job agendado percebe CVE nova numa lib velha.
+- `permissions` por job: menor privilégio (só o Gitleaks escreve, para comentar no PR).
+
+**Avaliar PR do Dependabot**
+1. Tipo (patch, minor, major; major de action costuma ser só a versão do Node).
+2. Release notes no próprio PR ("breaking", "removed", "deprecated").
+3. Checks verdes.
+4. **O que os testes não cobrem** (nenhum teste abre o Swagger → subir e conferir na mão).
+5. Merge; se der ruim, Revert.
+- Pendentes: actions e Maven (baixo risco); **Boot 4.2.1 + springdoc 3.3.1 juntos** (médio; conferir se o override do Tomcat pode sair). `@dependabot rebase` depois que o `security.yml` entrar na main.
+
+**SAST no trabalho (falso positivo sem acesso à configuração)**
+- Sem acesso é proposital: **segregação de funções** (quem escreve não aprova a exceção do próprio código; auditoria).
+- Roteiro: entender a regra e o caminho do dado (source → sink) → decidir com honestidade → se for falso, documentar por que não é explorável → canal formal (AppSec) → reescrever só se ficar igualmente seguro → escalar com o caso pronto.
+- Pipeline com check demais: paralelizar, falhar rápido, separar bloqueante de informativo, scan pesado agendado, cache e filtro por caminho. Propor melhoria com **números**.
+
+**README final:** motivação em primeira pessoa (a experiência no setor financeiro), problema com exemplo concreto (Pix de R$ 100 vira R$ 200), arquitetura com diagrama **Mermaid** (o GitHub desenha), cada ADR com uma linha do **porquê**, tabela da API, testes por camada e trade-offs (autenticação, tipos de conta, snapshot de saldo).
+
+### Armadilhas em que caí
+
+- Entendi "Problema" do README como a classe `ProblemDetail`.
+- Misturei problema com solução, e soluções trocadas: retry de rede "resolvido com estorno"; auditoria "resolvida com Idempotency-Key".
+- "Tabela de estorno" (três vezes): o estorno é um lançamento na **mesma** tabela, com `estorno_de`.
+- "Razão Social" no Swagger (é razão **contábil**).
+- Testes "garantem que seja testado" (circular); casos de uso descritos como "mocks" (são **fakes**).
+- Cópias não relidas no Swagger: 404 no criar, 201 no GET.
+- Concatenação sem espaço entre strings da `description`; descrição repetindo o summary.
+- README prometendo "observabilidade" que o projeto não entrega.
+
+### Perguntas
+
+<details><summary>Uma dependência transitiva tem CVE. Qual o primeiro passo?</summary>
+
+Descobrir quem a traz (dependency:tree) e se ela é gerenciada pelo framework. Se for, atualizar o framework para o patch mais recente, que já traz as versões corrigidas e testadas juntas. Override manual de versão fica como último recurso, com comentário dizendo quando remover.
+</details>
+
+<details><summary>Por que fixar uma GitHub Action pelo SHA e não pela tag?</summary>
+
+Porque uma tag pode ser movida para outro commit (foi o que aconteceu com a trivy-action em 2026, com malware). O SHA identifica um commit imutável. O comentário com a versão ajuda humanos e o Dependabot.
+</details>
+
+<details><summary>Qual a diferença entre CodeQL, Trivy, Gitleaks e Dependency Review?</summary>
+
+CodeQL é SAST: analisa o meu código. Trivy procura CVEs nas dependências. Dependency Review bloqueia, no PR, a entrada de dependência vulnerável nova. Gitleaks procura segredos no histórico do Git.
+</details>
+
+<details><summary>Por que um scan de dependências deve rodar agendado, mesmo sem commit?</summary>
+
+Porque CVEs novas são publicadas sobre versões antigas. Um projeto parado não recebe push, então só um job agendado percebe que uma lib que já estava lá virou vulnerável.
+</details>
+
+<details><summary>Como você lida com falso positivo de SAST num banco, sem acesso à configuração da ferramenta?</summary>
+
+Entendo a regra e o caminho do dado, confirmo que é falso, documento por que não é explorável (por exemplo, parâmetro bind ou validação contra lista fechada) e abro a exceção pelo canal formal do time de segurança, que audita e registra. Se der para reescrever o trecho de forma igualmente segura e que a ferramenta entenda, também vale.
+</details>
+
+<details><summary>Por que os erros 4xx apareciam com o schema do sucesso no Swagger, e como corrigir?</summary>
+
+O springdoc assume que todo @ApiResponse devolve o tipo de retorno do método. A correção global é um OpenApiCustomizer que percorre as operações e troca o conteúdo das respostas 4xx por application/problem+json com o schema do ProblemDetail.
 </details>
 
 ---
